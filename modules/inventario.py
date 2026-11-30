@@ -77,14 +77,65 @@ def _obter_qtd_lote(lote: dict) -> int:
     return 0
 
 
-def _chave_agrupamento_epi(epi: dict) -> tuple[str, str, str]:
-    sku = _normalizar_texto(epi.get("codigo_sku") or epi.get("sku") or "")
-    ca = _normalizar_texto(epi.get("numero_ca") or epi.get("ca") or epi.get("codigo_ca") or "")
-    dt_val = _parse_data(epi.get("data_validade_ca") or epi.get("validade_ca"))
-    val_norm = dt_val.strftime("%Y-%m-%d") if dt_val else _normalizar_texto(
-        epi.get("data_validade_ca") or epi.get("validade_ca") or ""
-    )
-    return (sku, ca, val_norm)
+def _resolver_item_lote(
+    lote: dict,
+    mapa_epis: dict[str, dict],
+    mapa_uniformes: dict[str, dict],
+) -> tuple[str, str, dict]:
+    """
+    Retorna (categoria_rotulo, chave_unica_item, dicionario_item).
+    """
+    tipo_item_raw = _normalizar_texto(lote.get("tipo_item") or lote.get("categoria") or "")
+    uid = str(lote.get("uniforme_id") or "").strip()
+    eid = str(lote.get("epi_id") or "").strip()
+    iid = str(lote.get("item_id") or "").strip()
+
+    if tipo_item_raw in ("uniforme", "uniformes"):
+        alvo_u = uid or iid
+        if alvo_u and alvo_u in mapa_uniformes:
+            return "UNIFORME", f"UNIFORME::{alvo_u}", mapa_uniformes[alvo_u]
+
+    if uid and uid in mapa_uniformes:
+        return "UNIFORME", f"UNIFORME::{uid}", mapa_uniformes[uid]
+
+    if eid and eid in mapa_epis:
+        return "EPI", f"EPI::{eid}", mapa_epis[eid]
+
+    if iid and iid in mapa_uniformes and not eid:
+        return "UNIFORME", f"UNIFORME::{iid}", mapa_uniformes[iid]
+
+    if iid and iid in mapa_epis:
+        return "EPI", f"EPI::{iid}", mapa_epis[iid]
+
+    if eid:
+        return "EPI", f"EPI::{eid}", {"id": eid}
+    if uid:
+        return "UNIFORME", f"UNIFORME::{uid}", {"id": uid}
+    if iid:
+        rot = "UNIFORME" if "unif" in tipo_item_raw else "EPI"
+        return rot, f"{rot}::{iid}", {"id": iid}
+
+    return "EPI", f"LOTE::{lote.get('id')}", {}
+
+
+def _chave_agrupamento_item(categoria: str, chave_item: str, item: dict) -> tuple:
+    sku = _normalizar_texto(item.get("codigo_sku") or item.get("sku") or "")
+    if categoria == "UNIFORME":
+        ref_extra = _normalizar_texto(
+            " | ".join(
+                str(x or "").strip()
+                for x in (item.get("tipo"), item.get("tamanho"), item.get("cor"))
+                if str(x or "").strip()
+            )
+        )
+        val_norm = ""
+    else:
+        ref_extra = _normalizar_texto(item.get("numero_ca") or item.get("ca") or item.get("codigo_ca") or "")
+        dt_val = _parse_data(item.get("data_validade_ca") or item.get("validade_ca"))
+        val_norm = dt_val.strftime("%Y-%m-%d") if dt_val else _normalizar_texto(
+            item.get("data_validade_ca") or item.get("validade_ca") or ""
+        )
+    return (categoria, chave_item, sku, ref_extra, val_norm)
 
 
 def _extrair_coluna_pgrst204(msg: str) -> str | None:
@@ -99,14 +150,14 @@ def _extrair_coluna_pgrst204(msg: str) -> str | None:
 
 def _inserir_inventario_com_fallback(supabase, payload: dict):
     dados = _para_maiusculo(dict(payload))
-    for _ in range(20):
+    for _ in range(25):
         try:
             res = supabase.table("inventario_epi").insert(dados).execute()
             return res
         except Exception as e:
             msg = str(e)
             col_invalida = _extrair_coluna_pgrst204(msg)
-            if col_invalida and col_invalida in dados and col_invalida != "epi_id":
+            if col_invalida and col_invalida in dados and col_invalida not in ("epi_id", "uniforme_id", "item_id"):
                 dados.pop(col_invalida)
                 continue
             raise
@@ -178,19 +229,21 @@ def render_inventario() -> None:
         return
 
     epis = _buscar_tabela("epis")
+    uniformes = _buscar_tabela("uniformes")
     lotes = _buscar_tabela("inventario_epi")
 
     mapa_epis = {str(e.get("id") or "").strip(): e for e in epis if e.get("id") is not None}
+    mapa_uniformes = {str(u.get("id") or "").strip(): u for u in uniformes if u.get("id") is not None}
 
-    saldos_por_epi: dict[str, int] = {}
-    qtd_registros_por_epi: dict[str, int] = {}
+    saldos_por_chave: dict[str, int] = {}
+    qtd_registros_por_chave: dict[str, int] = {}
     for lote in lotes:
-        eid = str(lote.get("epi_id") or "").strip()
-        if not eid:
+        cat_l, chave_l, _ = _resolver_item_lote(lote, mapa_epis, mapa_uniformes)
+        if not chave_l:
             continue
         qtd = _obter_qtd_lote(lote)
-        saldos_por_epi[eid] = saldos_por_epi.get(eid, 0) + qtd
-        qtd_registros_por_epi[eid] = qtd_registros_por_epi.get(eid, 0) + 1
+        saldos_por_chave[chave_l] = saldos_por_chave.get(chave_l, 0) + qtd
+        qtd_registros_por_chave[chave_l] = qtd_registros_por_chave.get(chave_l, 0) + 1
 
     tab1, tab2, tab3 = st.tabs([
         "📦 Estoque / Lotes no Inventário",
@@ -201,38 +254,61 @@ def render_inventario() -> None:
     with tab1:
         col_t, col_b = st.columns([4, 1])
         with col_t:
-            st.subheader("📊 Saldo Atual por EPI (Agrupado por SKU, CA e Validade)")
+            st.subheader("📊 Saldo Atual de EPIs e Uniformes (Agrupado por SKU, Referência/CA e Validade)")
         with col_b:
             if st.button("🔄 Atualizar", key="btn_atualizar_inv", use_container_width=True):
                 _limpar_cache_inventario()
                 st.rerun()
 
-        if epis:
-            agrupados: dict[tuple[str, str, str], dict] = {}
-            for e in epis:
-                eid = str(e.get("id") or "").strip()
-                chave = _chave_agrupamento_epi(e)
-                sku_disp = str(e.get("codigo_sku") or e.get("sku") or "—").strip().upper()
-                desc_disp = str(
-                    e.get("descricao") or e.get("nome_epi") or e.get("nome") or "—"
-                ).strip().upper()
-                ca_disp = str(e.get("numero_ca") or e.get("ca") or e.get("codigo_ca") or "—").strip().upper()
-                val_disp = _formatar_data_br(e.get("data_validade_ca") or e.get("validade_ca"))
-                saldo_epi = saldos_por_epi.get(eid, 0)
-                regs_epi = qtd_registros_por_epi.get(eid, 0)
+        catalogo_combinado: list[tuple[str, str, dict]] = []
+        for e in epis:
+            eid = str(e.get("id") or "").strip()
+            if eid:
+                catalogo_combinado.append(("EPI", f"EPI::{eid}", e))
+        for u in uniformes:
+            uid = str(u.get("id") or "").strip()
+            if uid:
+                catalogo_combinado.append(("UNIFORME", f"UNIFORME::{uid}", u))
 
-                if chave not in agrupados:
-                    agrupados[chave] = {
+        if catalogo_combinado:
+            agrupados: dict[tuple, dict] = {}
+            for categoria, chave_item, item in catalogo_combinado:
+                chave_grp = _chave_agrupamento_item(categoria, chave_item, item)
+                sku_disp = str(item.get("codigo_sku") or item.get("sku") or "—").strip().upper()
+                desc_disp = str(
+                    item.get("descricao") or item.get("nome_epi") or item.get("nome") or "—"
+                ).strip().upper()
+
+                if categoria == "UNIFORME":
+                    partes_u = [
+                        str(x or "").strip().upper()
+                        for x in (item.get("tipo"), item.get("tamanho"), item.get("cor"))
+                        if str(x or "").strip()
+                    ]
+                    ca_ref_disp = " / ".join(partes_u) if partes_u else "UNIFORME"
+                    val_disp = "—"
+                else:
+                    ca_ref_disp = str(
+                        item.get("numero_ca") or item.get("ca") or item.get("codigo_ca") or "—"
+                    ).strip().upper()
+                    val_disp = _formatar_data_br(item.get("data_validade_ca") or item.get("validade_ca"))
+
+                saldo_item = saldos_por_chave.get(chave_item, 0)
+                regs_item = qtd_registros_por_chave.get(chave_item, 0)
+
+                if chave_grp not in agrupados:
+                    agrupados[chave_grp] = {
+                        "Categoria": categoria,
                         "SKU": sku_disp,
-                        "EPI": desc_disp,
-                        "CA": ca_disp,
+                        "Item": desc_disp,
+                        "CA / Detalhes": ca_ref_disp,
                         "Validade": val_disp,
-                        "Saldo Total": saldo_epi,
-                        "Qtd. Registros": regs_epi,
+                        "Saldo Total": saldo_item,
+                        "Qtd. Registros": regs_item,
                     }
                 else:
-                    agrupados[chave]["Saldo Total"] += saldo_epi
-                    agrupados[chave]["Qtd. Registros"] += regs_epi
+                    agrupados[chave_grp]["Saldo Total"] += saldo_item
+                    agrupados[chave_grp]["Qtd. Registros"] += regs_item
 
             st.dataframe(
                 pd.DataFrame(list(agrupados.values())),
@@ -240,21 +316,31 @@ def render_inventario() -> None:
                 hide_index=True,
             )
         else:
-            st.info("Nenhum EPI cadastrado no catálogo.")
+            st.info("Nenhum EPI ou uniforme cadastrado no catálogo.")
 
         with st.expander("Ver lançamentos individuais (lotes / entradas)"):
             if lotes:
                 linhas_lotes = []
                 for lote in lotes:
-                    eid = str(lote.get("epi_id") or "").strip()
-                    ep = mapa_epis.get(eid, {})
-                    sku = str(ep.get("codigo_sku") or ep.get("sku") or "—").strip().upper()
-                    desc = str(ep.get("descricao") or ep.get("nome_epi") or ep.get("nome") or "—").strip().upper()
-                    ca = str(ep.get("numero_ca") or ep.get("ca") or "—").strip().upper()
+                    cat_l, _, item_l = _resolver_item_lote(lote, mapa_epis, mapa_uniformes)
+                    sku = str(item_l.get("codigo_sku") or item_l.get("sku") or "—").strip().upper()
+                    desc = str(
+                        item_l.get("descricao") or item_l.get("nome_epi") or item_l.get("nome") or "—"
+                    ).strip().upper()
+                    if cat_l == "UNIFORME":
+                        partes_u = [
+                            str(x or "").strip().upper()
+                            for x in (item_l.get("tipo"), item_l.get("tamanho"), item_l.get("cor"))
+                            if str(x or "").strip()
+                        ]
+                        ref_l = " / ".join(partes_u) if partes_u else "UNIFORME"
+                    else:
+                        ref_l = str(item_l.get("numero_ca") or item_l.get("ca") or "—").strip().upper()
                     linhas_lotes.append({
+                        "Categoria": cat_l,
                         "SKU": sku,
-                        "EPI": desc,
-                        "CA": ca,
+                        "Item": desc,
+                        "CA / Detalhes": ref_l,
                         "Lote": str(lote.get("codigo_lote") or "—").strip().upper(),
                         "Quantidade": _obter_qtd_lote(lote),
                         "Data Entrada": _formatar_data_br(lote.get("data_entrada") or lote.get("created_at")),
@@ -265,28 +351,41 @@ def render_inventario() -> None:
                 st.info("Nenhum lançamento individual encontrado no inventário.")
 
     with tab2:
-        st.subheader("➕ Entrada no Inventário")
-        if not epis:
-            st.info("Cadastre um EPI antes de lançar entradas no inventário.")
-        else:
-            opcoes_epi = []
-            for e in epis:
-                eid = str(e.get("id") or "").strip()
-                if not eid:
-                    continue
-                sku = str(e.get("codigo_sku") or e.get("sku") or "—").strip().upper()
-                desc = str(e.get("descricao") or e.get("nome_epi") or e.get("nome") or "EPI").strip().upper()
-                ca = str(e.get("numero_ca") or e.get("ca") or "—").strip().upper()
-                val = _formatar_data_br(e.get("data_validade_ca") or e.get("validade_ca"))
-                opcoes_epi.append((eid, f"{desc} — SKU {sku} | CA {ca} | VAL. {val}"))
+        st.subheader("➕ Entrada no Inventário (Compras / Reposição de EPIs e Uniformes)")
+        opcoes_itens: list[tuple[str, str, str]] = []
+        for e in epis:
+            eid = str(e.get("id") or "").strip()
+            if not eid:
+                continue
+            sku = str(e.get("codigo_sku") or e.get("sku") or "—").strip().upper()
+            desc = str(e.get("descricao") or e.get("nome_epi") or e.get("nome") or "EPI").strip().upper()
+            ca = str(e.get("numero_ca") or e.get("ca") or "—").strip().upper()
+            val = _formatar_data_br(e.get("data_validade_ca") or e.get("validade_ca"))
+            chave_op = f"EPI::{eid}"
+            opcoes_itens.append((chave_op, f"[EPI] {desc} — SKU {sku} | CA {ca} | VAL. {val}", eid))
 
+        for u in uniformes:
+            uid = str(u.get("id") or "").strip()
+            if not uid:
+                continue
+            sku = str(u.get("codigo_sku") or u.get("sku") or "—").strip().upper()
+            desc = str(u.get("descricao") or u.get("nome") or "UNIFORME").strip().upper()
+            tam = str(u.get("tamanho") or "—").strip().upper()
+            cor = str(u.get("cor") or "—").strip().upper()
+            chave_op = f"UNIFORME::{uid}"
+            opcoes_itens.append((chave_op, f"[UNIFORME] {desc} ({tam} • {cor}) — SKU {sku}", uid))
+
+        if not opcoes_itens:
+            st.info("Cadastre um EPI ou uniforme antes de lançar entradas no inventário.")
+        else:
+            mapa_opcoes = {o[0]: o for o in opcoes_itens}
             with st.form("form_entrada_inventario", clear_on_submit=True):
                 c1, c2, c3 = st.columns(3)
                 with c1:
-                    epi_sel_id = st.selectbox(
-                        "Selecione o EPI *",
-                        options=[o[0] for o in opcoes_epi],
-                        format_func=lambda eid: dict(opcoes_epi).get(eid, eid),
+                    item_sel_chave = st.selectbox(
+                        "Selecione o EPI ou Uniforme *",
+                        options=[o[0] for o in opcoes_itens],
+                        format_func=lambda k: mapa_opcoes[k][1],
                     )
                 with c2:
                     quantidade_entrada = st.number_input("Quantidade *", min_value=1, value=1, step=1)
@@ -301,24 +400,31 @@ def render_inventario() -> None:
 
                 e1, e2 = st.columns(2)
                 with e1:
-                    codigo_lote = st.text_input("Código do Lote", placeholder="EX: LOTE-2026-11")
+                    codigo_lote = st.text_input("Código do Lote / Compra", placeholder="EX: LOTE-2026-11")
                 with e2:
                     observacoes_entrada = st.text_input("Observações", placeholder="EX: NOTA FISCAL / REPOSIÇÃO")
 
                 if st.form_submit_button("💾 Registrar Entrada"):
                     try:
+                        cat_sel, id_sel = item_sel_chave.split("::", 1)
                         payload = {
-                            "epi_id": epi_sel_id,
+                            "tipo_item": cat_sel,
+                            "item_id": id_sel,
                             "codigo_lote": (codigo_lote.strip() or f"ENT-{data_entrada.strftime('%Y%m%d')}").upper(),
                             "quantidade_disponivel": int(quantidade_entrada),
                             "quantidade": int(quantidade_entrada),
                             "data_entrada": str(data_entrada),
                             "observacoes": observacoes_entrada.strip().upper(),
                         }
+                        if cat_sel == "EPI":
+                            payload["epi_id"] = id_sel
+                        else:
+                            payload["uniforme_id"] = id_sel
+
                         _inserir_inventario_com_fallback(supabase, payload)
                         st.session_state[CHAVE_MSG_INVENTARIO] = {
                             "tipo": "success",
-                            "texto": f"ENTRADA DE {int(quantidade_entrada)} UN. REGISTRADA NO INVENTÁRIO!",
+                            "texto": f"ENTRADA DE {int(quantidade_entrada)} UN. ({cat_sel}) REGISTRADA NO INVENTÁRIO!",
                         }
                         _limpar_cache_inventario()
                         st.rerun()
@@ -338,12 +444,13 @@ def render_inventario() -> None:
                     continue
                 chave_lote = str(lid)
                 mapa_lotes[chave_lote] = lote
-                eid = str(lote.get("epi_id") or "").strip()
-                ep = mapa_epis.get(eid, {})
-                desc = str(ep.get("descricao") or ep.get("nome_epi") or ep.get("nome") or "EPI").strip().upper()
+                cat_l, _, item_l = _resolver_item_lote(lote, mapa_epis, mapa_uniformes)
+                desc = str(
+                    item_l.get("descricao") or item_l.get("nome_epi") or item_l.get("nome") or "ITEM"
+                ).strip().upper()
                 lote_cod = str(lote.get("codigo_lote") or f"LOTE-{idx_l + 1}").strip().upper()
                 saldo_atual = _obter_qtd_lote(lote)
-                opcoes_lotes.append((chave_lote, f"{desc} — {lote_cod} (SALDO ATUAL: {saldo_atual})"))
+                opcoes_lotes.append((chave_lote, f"[{cat_l}] {desc} — {lote_cod} (SALDO ATUAL: {saldo_atual})"))
 
             lote_sel_chave = st.selectbox(
                 "Selecione o Lote",
