@@ -44,7 +44,7 @@ MESES_PT = {
 }
 
 
-@st.cache_data(ttl=10, show_spinner=False)
+@st.cache_data(ttl=5, show_spinner=False)
 def _buscar_tabela(nome_tabela: str) -> list[dict]:
     supabase = get_supabase()
     try:
@@ -866,9 +866,6 @@ def _gerar_pdf_recibo_entrega_bytes(
     sku_item: str = "—",
     motivo_obs: str = "",
 ) -> bytes:
-    """
-    Gera recibo individual por entrega para EPI (modelos Padrão ou Câmara Fria) ou Uniforme.
-    """
     page_w = 595.0
     page_h = 842.0
     margin_x = 34.0
@@ -1004,7 +1001,6 @@ def _gerar_pdf_recibo_entrega_bytes(
     cmds.append(f"BT /F1 8 Tf {margin_x + 95.0:.1f} {y - 11.0:.1f} Td ({_escapar_pdf('Assinatura')}) Tj ET")
     y -= 28.0
 
-    # Tabela da entrega específica (por entrega)
     if eh_uniforme:
         col_w = [82.0, 56.0, 219.0, 65.0, usable_w - 422.0]
         headers = ["Data Entrega", "QTDE", "Uniforme / SKU", "Ref.", "Assinatura"]
@@ -1613,7 +1609,6 @@ def render_relatorio_colaborador() -> None:
             f"**Status:**  \n🟢 {status}" if _normalizar(status) == "ativo" else f"**Status:**  \n{status}"
         )
 
-    # Recibo recém-gerado em uma entrega (fica disponível para baixar/imprimir e marca como IMPRESSO)
     ultimo_rec = st.session_state.get("ultimo_recibo_gerado")
     if isinstance(ultimo_rec, dict) and ultimo_rec.get("pdf_bytes"):
         with st.container(border=True):
@@ -2022,7 +2017,6 @@ def render_relatorio_colaborador() -> None:
                 key="btn_baixar_pdf_colab",
             )
 
-            # Recibos individuais por entrega (apenas EPIs e Uniformes; Exames e Treinamentos não têm assinatura)
             entregas_recibo = [h for h in historico_itens if h.get("_permite_recibo")]
             st.markdown("---")
             st.subheader("🧾 Recibos de Entrega por Item (Assinatura do Colaborador)")
