@@ -325,4 +325,3 @@ def render_uniformes() -> None:
 
 
 render_cadastro_uniformes = render_uniformes
-```[cite: 11]
