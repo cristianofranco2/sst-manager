@@ -28,6 +28,21 @@ CAMINHOS_LOGO_CANDIDATOS = (
     "images/logo.png",
 )
 
+MESES_PT = {
+    1: "janeiro",
+    2: "fevereiro",
+    3: "marco",
+    4: "abril",
+    5: "maio",
+    6: "junho",
+    7: "julho",
+    8: "agosto",
+    9: "setembro",
+    10: "outubro",
+    11: "novembro",
+    12: "dezembro",
+}
+
 
 @st.cache_data(ttl=10, show_spinner=False)
 def _buscar_tabela(nome_tabela: str) -> list[dict]:
@@ -91,13 +106,6 @@ def _obter_qtd_lote(lote: dict) -> int:
 
 
 def _indicador_vencimento(data_venc_raw, hoje: date | None = None) -> tuple[str, str]:
-    """
-    Regras de alertas por bolinhas:
-    - 🔴 VENCIDO: dt_venc < hoje
-    - 🟠 VENCE EM ATÉ 10 DIAS: 0 <= (dt_venc - hoje).days <= 10
-    - 🟡 VENCE EM ATÉ 30 DIAS: 10 < (dt_venc - hoje).days <= 30
-    - 🟢 EM DIA: (dt_venc - hoje).days > 30
-    """
     ref_hoje = hoje or date.today()
     dt_venc = _parse_data(data_venc_raw)
     if dt_venc is None:
@@ -176,10 +184,6 @@ def _saldo_disponivel_item(inventario: list[dict], categoria_item: str, item_id:
 def _consumir_inventario_item(
     supabase, inventario: list[dict], categoria_item: str, item_id, qtd_consumir: int
 ) -> tuple[bool, str, int | None]:
-    """
-    Consome qtd_consumir do saldo de inventario_epi para o EPI ou Uniforme informado.
-    Retorna (sucesso, mensagem, lote_id_usado).
-    """
     id_alvo = str(item_id or "").strip()
     rotulo_cat = "UNIFORME" if _normalizar(categoria_item) == "uniforme" else "EPI"
     if not id_alvo:
@@ -485,6 +489,46 @@ def _formatar_periodo_meses(val) -> str:
         return txt
 
 
+def _sugerir_modelo_epi(item_dict: dict, setor: str = "", motivo: str = "") -> str:
+    texto = " ".join(
+        str(x or "")
+        for x in (
+            item_dict.get("descricao"),
+            item_dict.get("nome_epi"),
+            item_dict.get("nome"),
+            item_dict.get("setor"),
+            item_dict.get("observacoes"),
+            setor,
+            motivo,
+        )
+    ).lower()
+    if "camara fria" in texto or "câmara fria" in texto or "frio" in texto or "jaqueta" in texto:
+        return "CAMARA_FRIA"
+    return "PADRAO"
+
+
+def _obter_status_impressao(troca: dict) -> str:
+    troca_id = str(troca.get("id") or "").strip()
+    mapa_sessao = st.session_state.setdefault("status_impressao_recibos", {})
+    if troca_id and troca_id in mapa_sessao:
+        return "IMPRESSO" if _normalizar(mapa_sessao[troca_id]) == "impresso" else "PENDENTE"
+    val_db = _normalizar(troca.get("status_impressao") or "")
+    if val_db in ("impresso", "sim", "true", "1"):
+        return "IMPRESSO"
+    return "PENDENTE"
+
+
+def _marcar_status_impressao(supabase, troca: dict, novo_status: str) -> None:
+    status_limpo = "IMPRESSO" if _normalizar(novo_status) == "impresso" else "PENDENTE"
+    troca_id = str(troca.get("id") or "").strip()
+    if troca_id:
+        st.session_state.setdefault("status_impressao_recibos", {})[troca_id] = status_limpo
+        try:
+            supabase.table("historico_trocas_epi").update({"status_impressao": status_limpo}).eq("id", troca.get("id")).execute()
+        except Exception:
+            pass
+
+
 def _montar_historico_colaborador(
     colab_id: str,
     nome_colab: str,
@@ -494,9 +538,7 @@ def _montar_historico_colaborador(
     mapa_epis: dict[str, dict],
     mapa_uniformes: dict[str, dict],
     mapa_tipos_ex: dict[str, dict],
-    funcao_id: str | None = None,
-    nome_funcao: str = "—",
-    refs_trein: dict[str, int | None] | None = None,
+    setor_colab: str = "—",
 ) -> list[dict]:
     itens: list[dict] = []
 
@@ -506,48 +548,70 @@ def _montar_historico_colaborador(
         tipo_mov = _normalizar(t.get("tipo_item") or t.get("categoria") or "")
         uid = str(t.get("uniforme_id") or "").strip()
         eid = str(t.get("epi_id") or "").strip()
+        qtd_val = int(float(t.get("quantidade") or 1))
+        obs_t = str(t.get("motivo") or t.get("observacoes") or "").strip().upper()
+        dt_entrega_raw = t.get("data_entrega") or t.get("data_troca") or t.get("created_at")
+        dt_entrega = _parse_data(dt_entrega_raw)
+        status_imp = _obter_status_impressao(t)
 
         eh_uniforme = (tipo_mov in ("uniforme", "uniformes")) or bool(uid)
         if eh_uniforme:
             u_obj = mapa_uniformes.get(uid, {})
             nome_u = str(u_obj.get("descricao") or u_obj.get("nome") or "UNIFORME").strip().upper()
             tam_u = str(u_obj.get("tamanho") or "").strip().upper()
+            sku_u = str(u_obj.get("codigo_sku") or u_obj.get("sku") or "—").strip().upper()
             rotulo_item = f"{nome_u} ({tam_u})" if tam_u else nome_u
-            dt_entrega_raw = t.get("data_entrega") or t.get("data_troca") or t.get("created_at")
-            dt_entrega = _parse_data(dt_entrega_raw)
             dur_dias = _durabilidade_dias_item(u_obj)
             dt_venc_u = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else None
             bol_u, rot_u = _indicador_vencimento(dt_venc_u)
-            obs_u = str(t.get("motivo") or t.get("observacoes") or "").strip().upper()
-            det_u = f"QTD: {t.get('quantidade') or 1} | DUR.: {dur_dias} DIAS" + (f" — {obs_u}" if obs_u else "")
+            det_u = f"QTD: {qtd_val} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
             itens.append({
                 "Colaborador": nome_colab,
                 "Categoria": "UNIFORMES",
                 "Tipo": "TROCA DE UNIFORME",
                 "Item": rotulo_item,
                 "Data": _formatar_data_br(dt_entrega),
+                "_dt_ordem": dt_entrega or date.min,
                 "Vencimento": _formatar_data_br(dt_venc_u),
                 "Status": f"{bol_u} {rot_u}",
+                "Recibo": f"{'🖨️ IMPRESSO' if status_imp == 'IMPRESSO' else '⏳ PENDENTE'}",
+                "_status_impressao": status_imp,
+                "_permite_recibo": True,
+                "_troca_raw": t,
+                "_item_dict": u_obj,
+                "_qtd": qtd_val,
+                "_ca": "—",
+                "_sku": sku_u,
+                "_modelo_sugerido": "UNIFORME",
                 "Detalhes": det_u,
             })
         else:
             ep = mapa_epis.get(eid, {})
             nome_e = str(ep.get("descricao") or ep.get("nome_epi") or ep.get("nome") or "EPI").strip().upper()
-            dt_entrega_raw = t.get("data_entrega") or t.get("data_troca") or t.get("created_at")
-            dt_entrega = _parse_data(dt_entrega_raw)
+            ca_e = str(ep.get("numero_ca") or ep.get("ca") or ep.get("codigo_ca") or "—").strip().upper()
+            sku_e = str(ep.get("codigo_sku") or ep.get("sku") or "—").strip().upper()
             dur_dias = _durabilidade_dias_item(ep)
             dt_venc_epi = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else None
             bol_epi, rot_epi = _indicador_vencimento(dt_venc_epi)
-            obs_t = str(t.get("motivo") or t.get("observacoes") or "").strip().upper()
-            det_t = f"QTD: {t.get('quantidade') or 1} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
+            det_t = f"QTD: {qtd_val} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
             itens.append({
                 "Colaborador": nome_colab,
                 "Categoria": "EPIS",
                 "Tipo": "TROCA DE EPI",
                 "Item": nome_e,
                 "Data": _formatar_data_br(dt_entrega),
+                "_dt_ordem": dt_entrega or date.min,
                 "Vencimento": _formatar_data_br(dt_venc_epi),
                 "Status": f"{bol_epi} {rot_epi}",
+                "Recibo": f"{'🖨️ IMPRESSO' if status_imp == 'IMPRESSO' else '⏳ PENDENTE'}",
+                "_status_impressao": status_imp,
+                "_permite_recibo": True,
+                "_troca_raw": t,
+                "_item_dict": ep,
+                "_qtd": qtd_val,
+                "_ca": ca_e,
+                "_sku": sku_e,
+                "_modelo_sugerido": _sugerir_modelo_epi(ep, setor=setor_colab, motivo=obs_t),
                 "Detalhes": det_t,
             })
 
@@ -557,6 +621,7 @@ def _montar_historico_colaborador(
         tx_id = str(ex.get("tipo_exame_id") or ex.get("exame_id") or "").strip()
         tx_info = mapa_tipos_ex.get(tx_id, {})
         nome_ex = _nome_exame({**tx_info, **ex})
+        dt_real = _parse_data(ex.get("data_realizacao") or ex.get("data_exame") or ex.get("created_at"))
         venc_raw = ex.get("data_vencimento") or ex.get("proximo_vencimento") or ex.get("validade")
         bol, rot = _indicador_vencimento(venc_raw)
         det_ex = str(ex.get("observacoes") or ex.get("resultado") or "").strip().upper()
@@ -567,9 +632,13 @@ def _montar_historico_colaborador(
             "Categoria": "EXAMES",
             "Tipo": "RENOVAÇÃO DE EXAME",
             "Item": nome_ex,
-            "Data": _formatar_data_br(ex.get("data_realizacao") or ex.get("data_exame") or ex.get("created_at")),
+            "Data": _formatar_data_br(dt_real),
+            "_dt_ordem": dt_real or _parse_data(venc_raw) or date.min,
             "Vencimento": _formatar_data_br(venc_raw),
             "Status": f"{bol} {rot}",
+            "Recibo": "— (NÃO SE APLICA)",
+            "_status_impressao": "N/A",
+            "_permite_recibo": False,
             "Detalhes": det_ex,
         })
 
@@ -579,7 +648,7 @@ def _montar_historico_colaborador(
             continue
         nome_tr = _nome_treinamento(tr)
         venc_raw = tr.get("data_vencimento") or tr.get("validade")
-        dt_mov_tr = tr.get("data_realizacao") or tr.get("data_conclusao")
+        dt_mov_tr = _parse_data(tr.get("data_realizacao") or tr.get("data_conclusao"))
         if not dt_mov_tr and not venc_raw:
             continue
         bol, rot = _indicador_vencimento(venc_raw)
@@ -592,17 +661,22 @@ def _montar_historico_colaborador(
             "Tipo": "RENOVAÇÃO DE TREINAMENTO",
             "Item": nome_tr,
             "Data": _formatar_data_br(dt_mov_tr or venc_raw),
+            "_dt_ordem": dt_mov_tr or _parse_data(venc_raw) or date.min,
             "Vencimento": _formatar_data_br(venc_raw),
             "Status": f"{bol} {rot}",
+            "Recibo": "— (NÃO SE APLICA)",
+            "_status_impressao": "N/A",
+            "_permite_recibo": False,
             "Detalhes": det_tr,
         })
 
+    itens.sort(key=lambda x: x.get("_dt_ordem") or date.min, reverse=True)
     return itens
 
 
 def _texto_pdf_seguro(texto: str) -> str:
     s = str(texto or "")
-    s = s.replace("—", "-").replace("–", "-")
+    s = s.replace("—", "-").replace("–", "-").replace("•", "-")
     nfkd = unicodedata.normalize("NFKD", s)
     sem_acentos = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
     return sem_acentos.encode("ascii", "ignore").decode("ascii")
@@ -663,6 +737,337 @@ def _carregar_logo_rgb_para_pdf() -> tuple[int, int, bytes] | None:
     return None
 
 
+def _montar_pdf_com_comandos(paginas_cmds: list[list[str]], page_w: float, page_h: float, logo_img) -> bytes:
+    has_logo_img = logo_img is not None
+    objetos: list[bytes] = []
+    num_pag = len(paginas_cmds)
+
+    if has_logo_img:
+        iw, ih, rgb_bytes = logo_img
+        img_stream = zlib.compress(rgb_bytes, level=6)
+        img_obj_id = 5
+        page_start_id = 6
+        xobj_ref = f"/XObject << /ImLogo {img_obj_id} 0 R >> "
+    else:
+        img_obj_id = None
+        page_start_id = 5
+        xobj_ref = ""
+
+    page_ids = [page_start_id + i * 2 for i in range(num_pag)]
+    content_ids = [page_start_id + i * 2 + 1 for i in range(num_pag)]
+
+    objetos.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    objetos.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {num_pag} >>\nendobj\n".encode("ascii"))
+    objetos.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    objetos.append(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n")
+
+    if has_logo_img and img_obj_id is not None:
+        iw, ih, _ = logo_img
+        img_obj = (
+            f"{img_obj_id} 0 obj\n"
+            f"<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} "
+            f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+            f"/Length {len(img_stream)} >>\n"
+            f"stream\n"
+        ).encode("ascii") + img_stream + b"\nendstream\nendobj\n"
+        objetos.append(img_obj)
+
+    for i_p, cmds_p in enumerate(paginas_cmds):
+        pid = page_ids[i_p]
+        cid = content_ids[i_p]
+        stream_bytes = ("\n".join(cmds_p)).encode("ascii", "ignore")
+        page_obj = (
+            f"{pid} 0 obj\n"
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {int(page_w)} {int(page_h)}] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobj_ref}>> "
+            f"/Contents {cid} 0 R >>\n"
+            f"endobj\n"
+        ).encode("ascii")
+        content_obj = (
+            f"{cid} 0 obj\n"
+            f"<< /Length {len(stream_bytes)} >>\n"
+            f"stream\n"
+        ).encode("ascii") + stream_bytes + b"\nendstream\nendobj\n"
+        objetos.append(page_obj)
+        objetos.append(content_obj)
+
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objetos:
+        offsets.append(buf.tell())
+        buf.write(obj)
+
+    xref_pos = buf.tell()
+    total_objs = len(objetos) + 1
+    buf.write(f"xref\n0 {total_objs}\n".encode("ascii"))
+    buf.write(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+
+    buf.write(
+        f"trailer\n<< /Size {total_objs} /Root 1 0 R >>\n"
+        f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return buf.getvalue()
+
+
+def _desenhar_cabecalho_logo(
+    cmds: list[str],
+    margin_x: float,
+    top_header_y: float,
+    logo_img,
+    logo_draw_w: float,
+    logo_draw_h: float,
+    titulo_doc: str,
+    subtitulo_doc: str = "",
+) -> float:
+    has_logo_img = logo_img is not None
+    if has_logo_img:
+        y_img = top_header_y - logo_draw_h + 4.0
+        cmds.append(f"q {logo_draw_w:.2f} 0 0 {logo_draw_h:.2f} {margin_x:.2f} {y_img:.2f} cm /ImLogo Do Q")
+    else:
+        cmds.append("0.04 0.22 0.33 rg")
+        cmds.append(f"BT /F2 12 Tf {margin_x:.1f} {top_header_y - 11:.1f} Td ({_escapar_pdf('GLOBEX')}) Tj ET")
+        cmds.append(f"BT /F1 7.5 Tf {margin_x + 8:.1f} {top_header_y - 21:.1f} Td ({_escapar_pdf('MULTIMODAL')}) Tj ET")
+
+    x_info = margin_x + (logo_draw_w + 12.0 if has_logo_img else 88.0)
+    cmds.append("0.04 0.22 0.33 rg")
+    for idx_t, l_t in enumerate(_quebrar_linhas(titulo_doc, 68)):
+        cmds.append(f"BT /F2 10.5 Tf {x_info:.1f} {top_header_y - 9.0 - idx_t * 12.0:.1f} Td ({_escapar_pdf(l_t)}) Tj ET")
+
+    y_sub = top_header_y - 22.0
+    if subtitulo_doc:
+        cmds.append("0.72 0.11 0.11 rg")
+        cmds.append(f"BT /F2 9 Tf {x_info:.1f} {y_sub:.1f} Td ({_escapar_pdf(subtitulo_doc)}) Tj ET")
+        y_sub -= 12.0
+
+    cmds.append("0.18 0.22 0.28 rg")
+    cmds.append(
+        f"BT /F1 8.5 Tf {x_info:.1f} {y_sub:.1f} Td "
+        f"({_escapar_pdf('Empresa: Globex Armazenagem Multimodal Ltda')}) Tj ET"
+    )
+
+    y_line = y_sub - 10.0
+    cmds.append("0.04 0.22 0.33 RG 1.2 w")
+    cmds.append(f"{margin_x:.1f} {y_line:.1f} m {595.0 - margin_x:.1f} {y_line:.1f} l S")
+    return y_line - 14.0
+
+
+def _gerar_pdf_recibo_entrega_bytes(
+    categoria: str,
+    modelo_epi: str,
+    resumo_colab: dict,
+    item_nome: str,
+    quantidade: int,
+    data_entrega: date | None,
+    ca_epi: str = "—",
+    sku_item: str = "—",
+    motivo_obs: str = "",
+) -> bytes:
+    """
+    Gera recibo individual por entrega para EPI (modelos Padrão ou Câmara Fria) ou Uniforme.
+    """
+    page_w = 595.0
+    page_h = 842.0
+    margin_x = 34.0
+    usable_w = page_w - 2 * margin_x
+
+    logo_img = _carregar_logo_rgb_para_pdf()
+    logo_draw_w = 82.0
+    logo_draw_h = 32.0
+    if logo_img is not None:
+        iw, ih, _ = logo_img
+        prop = min(logo_draw_w / float(iw), logo_draw_h / float(ih))
+        logo_draw_w = iw * prop
+        logo_draw_h = ih * prop
+
+    eh_uniforme = _normalizar(categoria) == "uniforme"
+    eh_camara_fria = (not eh_uniforme) and (_normalizar(modelo_epi) == "camara_fria")
+
+    if eh_uniforme:
+        titulo_doc = "RECIBO DE ENTREGA DE UNIFORME"
+        subtitulo_doc = ""
+    elif eh_camara_fria:
+        titulo_doc = "FICHA DE FORNECIMENTO DE EQUIPAMENTO DE PROTECAO INDIVIDUAL - EPI"
+        subtitulo_doc = "AGENTE FISICO: FRIO"
+    else:
+        titulo_doc = "FICHA DE FORNECIMENTO DE EQUIPAMENTO DE PROTECAO INDIVIDUAL (EPI)"
+        subtitulo_doc = ""
+
+    cmds: list[str] = []
+    y = _desenhar_cabecalho_logo(
+        cmds, margin_x, page_h - 30.0, logo_img, logo_draw_w, logo_draw_h, titulo_doc, subtitulo_doc
+    )
+
+    nome_trab = resumo_colab.get("colaborador", "-")
+    funcao_trab = resumo_colab.get("funcao", "-")
+    admissao_trab = resumo_colab.get("admissao", "_____ /_____ /________")
+
+    cmds.append("0.11 0.15 0.21 rg")
+    cmds.append(f"BT /F2 8.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(f'Nome do Trabalhador: {nome_trab}')}) Tj ET")
+    y -= 13.0
+    cmds.append(
+        f"BT /F2 8.5 Tf {margin_x:.1f} {y:.1f} Td "
+        f"({_escapar_pdf(f'Funcao: {funcao_trab}          Admissao: {admissao_trab}')}) Tj ET"
+    )
+    y -= 16.0
+
+    if not eh_uniforme:
+        cmds.append(f"BT /F2 8.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf('TERMO DE RESPONSABILIDADE')}) Tj ET")
+        y -= 11.0
+
+        termo_padrao = (
+            "Declaro sob minha inteira responsabilidade a guarda e conservacao dos equipamentos de "
+            "protecao individual constantes nesta ficha de EPI. Assumo tambem a responsabilidade de "
+            "devolve-los integralmente ou parcialmente, quando solicitado, ou por ocasiao de eventual "
+            "rescisao de contrato, na data do respectivo aviso de qualquer das partes. "
+            "Tambem estou ciente que, na eventualidade de danificar ou extraviar o equipamento por ato "
+            "doloso ou culposo, estarei sujeito ao desconto do valor em meu salario, conforme paragrafo "
+            "unico do art. 158 da CLT. Tambem me comprometo a utiliza-los de forma correta e de acordo "
+            "com as instrucoes de treinamento referentes ao uso correto, guarda, conservacao e "
+            "higienizacao dos EPI, recebidas na presente data, fornecidas pela Empresa. Tambem estou "
+            "ciente que a nao utilizacao dos mesmos em minhas atividades profissionais, e ato faltoso e "
+            "passivel de punicoes legais e disciplinares de acordo com a Consolidacao das Leis do "
+            "Trabalho (CLT) - Capitulo V - Secao I - Art. 158o. c/c Norma Regulamentadora (NR) - "
+            "NR-1 e NR-6, disciplinadas pela Portaria MTb. n. 3.214/78 e artigo 191, itens I e II da "
+            "CLT e sumula n. 80 do TST."
+        )
+        cmds.append("0.15 0.19 0.25 rg")
+        for linha in _quebrar_linhas(termo_padrao, 98):
+            cmds.append(f"BT /F1 7.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
+            y -= 9.5
+        y -= 5.0
+
+        cmds.append("0.11 0.15 0.21 rg")
+        if eh_camara_fria:
+            cmds.append(f"BT /F2 8 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf('Cabe ao trabalhador, quanto ao EPI:')}) Tj ET")
+            y -= 10.0
+        else:
+            cmds.append(f"BT /F2 8 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf('6.6 Responsabilidades do trabalhador')}) Tj ET")
+            y -= 10.0
+            cmds.append(f"BT /F2 8 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf('6.6.1 Cabe ao trabalhador, quanto ao EPI:')}) Tj ET")
+            y -= 10.0
+
+        alineas = [
+            "a) usar o fornecido pela organizacao, observado o disposto no item 6.5.2;",
+            "b) utilizar apenas para a finalidade a que se destina;",
+            "c) responsabilizar-se pela limpeza, guarda e conservacao;",
+            "d) comunicar a organizacao quando extraviado, danificado ou qualquer alteracao que o torne improprio para uso; e",
+            "e) cumprir as determinacoes da organizacao sobre o uso adequado.",
+        ]
+        cmds.append("0.15 0.19 0.25 rg")
+        for al in alineas:
+            for linha in _quebrar_linhas(al, 96):
+                cmds.append(f"BT /F1 7.5 Tf {margin_x + 4:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
+                y -= 9.2
+
+        if eh_camara_fria:
+            y -= 3.0
+            texto_frio = (
+                "Os EPIs relacionados nesta ficha sao de uso exclusivo dos colaboradores da organizacao "
+                "e seu uso e obrigatorio durante a permanencia e o desempenho de atividades no interior "
+                "das camaras frias, conforme os riscos e orientacoes de seguranca aplicaveis. E vedada "
+                "a retirada dos EPIs das dependencias da empresa, salvo quando expressamente autorizada. "
+                "Declaro estar ciente de que constitui ato faltoso do empregado a recusa injustificada "
+                "do uso dos EPIs, conforme Art. 158, Lei 6.514 de 22.12.77, Capitulo V da CLT. A empresa "
+                "realizara a substituicao dos EPIs sempre que necessario, bem como sua higienizacao e "
+                "manutencao periodica, quando aplicaveis, conforme as orientacoes do fabricante e os "
+                "procedimentos internos."
+            )
+            for linha in _quebrar_linhas(texto_frio, 98):
+                cmds.append(f"BT /F1 7.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
+                y -= 9.2
+    else:
+        termo_uni = (
+            f"Declaro ter recebido da empresa Globex Armazenagem Multimodal Ltda o uniforme descrito "
+            f"neste recibo, comprometendo-me a utiliza-lo em servico, zelar por sua boa conservacao, "
+            f"limpeza e devolucao quando solicitado ou em caso de desligamento, conforme normas internas."
+        )
+        cmds.append("0.15 0.19 0.25 rg")
+        for linha in _quebrar_linhas(termo_uni, 98):
+            cmds.append(f"BT /F1 8 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
+            y -= 10.5
+
+    y -= 8.0
+    dt_ref = data_entrega or date.today()
+    mes_nome = MESES_PT.get(dt_ref.month, "")
+    cmds.append("0.11 0.15 0.21 rg")
+    cmds.append(
+        f"BT /F1 8.5 Tf {margin_x:.1f} {y:.1f} Td "
+        f"({_escapar_pdf(f'Indaiatuba, {dt_ref.day:02d} de {mes_nome} de {dt_ref.year}')}) Tj ET"
+    )
+    y -= 24.0
+    cmds.append("0.25 0.28 0.32 RG 0.7 w")
+    cmds.append(f"{margin_x:.1f} {y:.1f} m {margin_x + 250.0:.1f} {y:.1f} l S")
+    cmds.append(f"BT /F1 8 Tf {margin_x + 95.0:.1f} {y - 11.0:.1f} Td ({_escapar_pdf('Assinatura')}) Tj ET")
+    y -= 28.0
+
+    # Tabela da entrega específica (por entrega)
+    if eh_uniforme:
+        col_w = [82.0, 56.0, 219.0, 65.0, usable_w - 422.0]
+        headers = ["Data Entrega", "QTDE", "Uniforme / SKU", "Ref.", "Assinatura"]
+        valores = [
+            _formatar_data_br(dt_ref),
+            str(int(quantidade)),
+            f"{item_nome}" + (f" (SKU: {sku_item})" if sku_item and sku_item != "—" else ""),
+            "UNIFORME",
+            "",
+        ]
+    else:
+        col_w = [82.0, 56.0, 219.0, 65.0, usable_w - 422.0]
+        headers = ["Data Entrega", "QTDE", "Tipo de E.P.I.", "CA do EPI", "Assinatura"]
+        valores = [
+            _formatar_data_br(dt_ref),
+            str(int(quantidade)),
+            item_nome,
+            ca_epi or "—",
+            "",
+        ]
+
+    h_hdr = 20.0
+    bot_hdr = y - h_hdr
+    cmds.append("0.04 0.22 0.33 rg")
+    cmds.append(f"{margin_x:.1f} {bot_hdr:.1f} {usable_w:.1f} {h_hdr:.1f} re f")
+    cmds.append("0.04 0.22 0.33 RG 0.6 w")
+    cmds.append(f"{margin_x:.1f} {bot_hdr:.1f} {usable_w:.1f} {h_hdr:.1f} re S")
+
+    x_cur = margin_x
+    cmds.append("1.00 1.00 1.00 rg")
+    for i_c, h_txt in enumerate(headers):
+        if i_c > 0:
+            cmds.append("0.20 0.36 0.46 RG 0.5 w")
+            cmds.append(f"{x_cur:.1f} {bot_hdr:.1f} m {x_cur:.1f} {y:.1f} l S")
+        cmds.append(f"BT /F2 7.5 Tf {x_cur + 4:.1f} {bot_hdr + 6.5:.1f} Td ({_escapar_pdf(h_txt)}) Tj ET")
+        x_cur += col_w[i_c]
+
+    h_row = 28.0
+    bot_row = bot_hdr - h_row
+    cmds.append("1.00 1.00 1.00 rg")
+    cmds.append(f"{margin_x:.1f} {bot_row:.1f} {usable_w:.1f} {h_row:.1f} re f")
+    cmds.append("0.78 0.82 0.87 RG 0.6 w")
+    cmds.append(f"{margin_x:.1f} {bot_row:.1f} {usable_w:.1f} {h_row:.1f} re S")
+
+    x_cur = margin_x
+    cmds.append("0.11 0.15 0.21 rg")
+    for i_c, val_txt in enumerate(valores):
+        if i_c > 0:
+            cmds.append(f"{x_cur:.1f} {bot_row:.1f} m {x_cur:.1f} {bot_hdr:.1f} l S")
+        lin_v = _quebrar_linhas(val_txt, 34 if i_c == 2 else 14)[0]
+        cmds.append(f"BT /F1 7.5 Tf {x_cur + 4:.1f} {bot_row + 10.5:.1f} Td ({_escapar_pdf(lin_v)}) Tj ET")
+        x_cur += col_w[i_c]
+
+    y = bot_row - 14.0
+    if motivo_obs:
+        cmds.append("0.32 0.36 0.42 rg")
+        for l_obs in _quebrar_linhas(f"Observacoes / Motivo: {motivo_obs}", 96):
+            cmds.append(f"BT /F1 7.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(l_obs)}) Tj ET")
+            y -= 9.5
+
+    return _montar_pdf_com_comandos([cmds], page_w, page_h, logo_img)
+
+
 def _gerar_pdf_auditoria_bytes(resumo_colab: dict, linhas_historico: list[dict]) -> bytes:
     try:
         agora = datetime.now(ZoneInfo("America/Sao_Paulo"))
@@ -687,21 +1092,16 @@ def _gerar_pdf_auditoria_bytes(resumo_colab: dict, linhas_historico: list[dict])
 
     paginas_cmds: list[list[str]] = []
 
-    def desenhar_logo_globex(cmds: list[str], x_left: float, y_top: float) -> None:
-        if has_logo_img:
-            y_img = y_top - logo_draw_h + 4.0
-            cmds.append(f"q {logo_draw_w:.2f} 0 0 {logo_draw_h:.2f} {x_left:.2f} {y_img:.2f} cm /ImLogo Do Q")
-            return
-
-        cmds.append("0.04 0.22 0.33 rg")
-        cmds.append(f"BT /F2 13 Tf {x_left:.1f} {y_top - 11:.1f} Td ({_escapar_pdf('GLOBEX')}) Tj ET")
-        cmds.append("0.04 0.22 0.33 rg")
-        cmds.append(f"BT /F1 7.5 Tf {x_left + 12:.1f} {y_top - 22:.1f} Td ({_escapar_pdf('MULTIMODAL')}) Tj ET")
-
     def nova_pagina() -> tuple[list[str], float]:
         cmds: list[str] = []
         top_header_y = page_h - 32.0
-        desenhar_logo_globex(cmds, margin_x, top_header_y)
+        if has_logo_img:
+            y_img = top_header_y - logo_draw_h + 4.0
+            cmds.append(f"q {logo_draw_w:.2f} 0 0 {logo_draw_h:.2f} {margin_x:.2f} {y_img:.2f} cm /ImLogo Do Q")
+        else:
+            cmds.append("0.04 0.22 0.33 rg")
+            cmds.append(f"BT /F2 13 Tf {margin_x:.1f} {top_header_y - 11:.1f} Td ({_escapar_pdf('GLOBEX')}) Tj ET")
+            cmds.append(f"BT /F1 7.5 Tf {margin_x + 12:.1f} {top_header_y - 22:.1f} Td ({_escapar_pdf('MULTIMODAL')}) Tj ET")
 
         x_info = margin_x + (logo_draw_w + 14.0 if has_logo_img else 96.0)
         cmds.append("0.11 0.15 0.21 rg")
@@ -733,7 +1133,6 @@ def _gerar_pdf_auditoria_bytes(resumo_colab: dict, linhas_historico: list[dict])
         cmds.append(f"{margin_x:.1f} {y_line:.1f} m {page_w - margin_x:.1f} {y_line:.1f} l S")
 
         y_cursor = y_line - 22.0
-
         cmds.append("0.11 0.15 0.21 rg")
         cmds.append(
             f"BT /F2 11 Tf {margin_x:.1f} {y_cursor:.1f} Td ({_escapar_pdf('Dados do Colaborador')}) Tj ET"
@@ -780,7 +1179,6 @@ def _gerar_pdf_auditoria_bytes(resumo_colab: dict, linhas_historico: list[dict])
             )
 
         y_cursor = y_cursor - len(grid_rows) * row_h - 24.0
-
         cmds.append("0.11 0.15 0.21 rg")
         cmds.append(
             f"BT /F2 11 Tf {margin_x:.1f} {y_cursor:.1f} Td "
@@ -861,78 +1259,7 @@ def _gerar_pdf_auditoria_bytes(resumo_colab: dict, linhas_historico: list[dict])
         y_cur = bot_y
 
     paginas_cmds.append(cmds_atual)
-
-    objetos: list[bytes] = []
-    num_pag = len(paginas_cmds)
-
-    if has_logo_img:
-        iw, ih, rgb_bytes = logo_img
-        img_stream = zlib.compress(rgb_bytes, level=6)
-        img_obj_id = 5
-        page_start_id = 6
-        xobj_ref = f"/XObject << /ImLogo {img_obj_id} 0 R >> "
-    else:
-        img_obj_id = None
-        page_start_id = 5
-        xobj_ref = ""
-
-    page_ids = [page_start_id + i * 2 for i in range(num_pag)]
-    content_ids = [page_start_id + i * 2 + 1 for i in range(num_pag)]
-
-    objetos.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
-    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
-    objetos.append(f"2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {num_pag} >>\nendobj\n".encode("ascii"))
-    objetos.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
-    objetos.append(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>\nendobj\n")
-
-    if has_logo_img and img_obj_id is not None:
-        img_obj = (
-            f"{img_obj_id} 0 obj\n"
-            f"<< /Type /XObject /Subtype /Image /Width {iw} /Height {ih} "
-            f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
-            f"/Length {len(img_stream)} >>\n"
-            f"stream\n"
-        ).encode("ascii") + img_stream + b"\nendstream\nendobj\n"
-        objetos.append(img_obj)
-
-    for i_p, cmds_p in enumerate(paginas_cmds):
-        pid = page_ids[i_p]
-        cid = content_ids[i_p]
-        stream_bytes = ("\n".join(cmds_p)).encode("ascii", "ignore")
-        page_obj = (
-            f"{pid} 0 obj\n"
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {int(page_w)} {int(page_h)}] "
-            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> {xobj_ref}>> "
-            f"/Contents {cid} 0 R >>\n"
-            f"endobj\n"
-        ).encode("ascii")
-        content_obj = (
-            f"{cid} 0 obj\n"
-            f"<< /Length {len(stream_bytes)} >>\n"
-            f"stream\n"
-        ).encode("ascii") + stream_bytes + b"\nendstream\nendobj\n"
-        objetos.append(page_obj)
-        objetos.append(content_obj)
-
-    buf = io.BytesIO()
-    buf.write(b"%PDF-1.4\n")
-    offsets = [0]
-    for obj in objetos:
-        offsets.append(buf.tell())
-        buf.write(obj)
-
-    xref_pos = buf.tell()
-    total_objs = len(objetos) + 1
-    buf.write(f"xref\n0 {total_objs}\n".encode("ascii"))
-    buf.write(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
-
-    buf.write(
-        f"trailer\n<< /Size {total_objs} /Root 1 0 R >>\n"
-        f"startxref\n{xref_pos}\n%%EOF\n".encode("ascii")
-    )
-    return buf.getvalue()
+    return _montar_pdf_com_comandos(paginas_cmds, page_w, page_h, logo_img)
 
 
 def _conteudo_dialog_troca_item(
@@ -940,12 +1267,13 @@ def _conteudo_dialog_troca_item(
     inventario: list[dict],
     categoria_item: str,
     colab_sel_id: str,
-    nome_colab: str,
+    resumo_colab: dict,
     item_dict: dict,
     qtd_req,
     dur_dias: int,
     fechar_cb,
 ) -> None:
+    nome_colab = resumo_colab.get("colaborador", "-")
     eh_uniforme = _normalizar(categoria_item) == "uniforme"
     rotulo_cat = "UNIFORME" if eh_uniforme else "EPI"
     nome_item_str = str(
@@ -955,6 +1283,7 @@ def _conteudo_dialog_troca_item(
     nome_exibicao = f"{nome_item_str} ({tam_str})" if (eh_uniforme and tam_str) else nome_item_str
 
     sku_str = str(item_dict.get("codigo_sku") or item_dict.get("sku") or "—").strip().upper()
+    ca_str = str(item_dict.get("numero_ca") or item_dict.get("ca") or item_dict.get("codigo_ca") or "—").strip().upper()
     id_alvo = str(item_dict.get("id") or "").strip()
     hoje_dt = date.today()
 
@@ -977,6 +1306,18 @@ def _conteudo_dialog_troca_item(
     motivo_troca = st.text_input(
         "Motivo / Obs.", placeholder="EX: TROCA PERIÓDICA", key=f"m_troca_{chave_base}"
     )
+
+    modelo_escolhido = "UNIFORME"
+    if not eh_uniforme:
+        sug = _sugerir_modelo_epi(item_dict, setor=resumo_colab.get("setor", ""), motivo=motivo_troca)
+        modelo_escolhido = st.selectbox(
+            "Modelo do Recibo de EPI",
+            options=["PADRAO", "CAMARA_FRIA"],
+            index=1 if sug == "CAMARA_FRIA" else 0,
+            format_func=lambda m: "Modelo 2 — Câmara Fria (Agente Físico: Frio)" if m == "CAMARA_FRIA" else "Modelo 1 — EPI Padrão",
+            key=f"mod_recibo_{chave_base}",
+        )
+
     novo_venc_prev = data_troca + timedelta(days=dur_dias)
     st.caption(
         f"Durabilidade: **{dur_dias} DIAS** — Vencimento calculado pela entrega: **{novo_venc_prev.strftime('%d/%m/%Y')}**"
@@ -1010,22 +1351,46 @@ def _conteudo_dialog_troca_item(
                 "data_vencimento": str(novo_venc_prev),
                 "motivo": motivo_troca.strip().upper(),
                 "observacoes": motivo_troca.strip().upper(),
+                "status_impressao": "PENDENTE",
+                "modelo_recibo": modelo_escolhido,
             }
             if eh_uniforme:
                 payload_troca["uniforme_id"] = item_dict.get("id")
             else:
                 payload_troca["epi_id"] = item_dict.get("id")
 
-            _executar_insert_fallback(
+            res_ins = _executar_insert_fallback(
                 supabase,
                 "historico_trocas_epi",
                 payload_troca,
                 obrigatorias={"colaborador_id", "quantidade"},
             )
+            inserido = (res_ins.data or [{}])[0] if getattr(res_ins, "data", None) else {}
+            novo_id_troca = inserido.get("id")
+
+            pdf_recibo = _gerar_pdf_recibo_entrega_bytes(
+                categoria=rotulo_cat,
+                modelo_epi=modelo_escolhido,
+                resumo_colab=resumo_colab,
+                item_nome=nome_exibicao,
+                quantidade=int(qtd_troca),
+                data_entrega=data_troca,
+                ca_epi=ca_str,
+                sku_item=sku_str,
+                motivo_obs=motivo_troca.strip().upper(),
+            )
+            st.session_state["ultimo_recibo_gerado"] = {
+                "troca_id": novo_id_troca,
+                "troca_raw": inserido or payload_troca,
+                "pdf_bytes": pdf_recibo,
+                "nome_arquivo": f"recibo_{rotulo_cat.lower()}_{re.sub(r'[^a-zA-Z0-9]', '_', nome_exibicao)}_{data_troca.strftime('%Y%m%d')}.pdf",
+                "titulo": f"Recibo de Entrega — {nome_exibicao} ({int(qtd_troca)} UN.)",
+            }
+
             fechar_cb()
             st.session_state["msg_relatorio_colab"] = {
                 "tipo": "success",
-                "texto": f"TROCA DE {nome_exibicao} ({int(qtd_troca)} UN.) REGISTRADA PARA {nome_colab}! {msg_inv}",
+                "texto": f"TROCA DE {nome_exibicao} ({int(qtd_troca)} UN.) REGISTRADA PARA {nome_colab}! {msg_inv} RECIBO DISPONÍVEL ABAIXO (STATUS: PENDENTE ATÉ IMPRIMIR).",
             }
             _limpar_cache()
             st.rerun()
@@ -1050,7 +1415,7 @@ def _conteudo_dialog_renovar(
 ) -> None:
     chave_base = f"{tabela_destino}_{colab_sel_id}_{re.sub(r'[^a-zA-Z0-9]', '_', nome_item)}"
     hoje_dt = date.today()
-    st.caption(f"{tipo_label}: **{nome_item}**")
+    st.caption(f"{tipo_label}: **{nome_item}** (Exames e Treinamentos não exigem assinatura de recibo)")
 
     data_real = st.date_input(
         "Data de Realização / Conclusão",
@@ -1122,14 +1487,14 @@ if hasattr(st, "dialog"):
         inventario: list[dict],
         categoria_item: str,
         colab_sel_id: str,
-        nome_colab: str,
+        resumo_colab: dict,
         item_dict: dict,
         qtd_req,
         dur_dias: int,
         fechar_cb,
     ) -> None:
         _conteudo_dialog_troca_item(
-            supabase, inventario, categoria_item, colab_sel_id, nome_colab, item_dict, qtd_req, dur_dias, fechar_cb
+            supabase, inventario, categoria_item, colab_sel_id, resumo_colab, item_dict, qtd_req, dur_dias, fechar_cb
         )
 
     @st.dialog("🔁 Renovar Item")
@@ -1201,7 +1566,14 @@ def render_relatorio_colaborador() -> None:
         status = str(c.get("status") or "ATIVO").strip().upper()
         nome_c = str(c.get("nome_completo") or c.get("nome") or "COLABORADOR").strip().upper()
         mapa_nomes_colabs[cid] = nome_c
-        mapa_info_colabs[cid] = {"funcao_id": fid_c, "nome_funcao": nome_func_c}
+        mapa_info_colabs[cid] = {
+            "funcao_id": fid_c,
+            "nome_funcao": nome_func_c,
+            "matricula": matricula,
+            "setor": str(c.get("setor") or c.get("centro_custo") or c.get("departamento") or "—").strip().upper(),
+            "status": status,
+            "admissao": _formatar_data_br(c.get("data_admissao") or c.get("admissao") or c.get("created_at")),
+        }
         rotulos.append((cid, f"{nome_c} ({matricula}) — {nome_func_c} [{status}]"))
 
     with col_f:
@@ -1213,19 +1585,23 @@ def render_relatorio_colaborador() -> None:
         )
 
     colab_atual = mapa_colabs.get(colab_sel_id, {})
-    funcao_id, nome_funcao = _resolver_funcao_colaborador(colab_atual, funcoes, cargos)
-    matricula = str(colab_atual.get("matricula") or "—").strip().upper()
-    setor = str(
-        colab_atual.get("setor")
-        or colab_atual.get("centro_custo")
-        or colab_atual.get("departamento")
-        or "—"
-    ).strip().upper()
-    status = str(colab_atual.get("status") or "ATIVO").strip().upper()
-    nome_colab = str(colab_atual.get("nome_completo") or colab_atual.get("nome") or "—").strip().upper()
-    admissao_str = _formatar_data_br(
-        colab_atual.get("data_admissao") or colab_atual.get("admissao") or colab_atual.get("created_at")
-    )
+    info_atual = mapa_info_colabs.get(colab_sel_id, {})
+    funcao_id = info_atual.get("funcao_id")
+    nome_funcao = info_atual.get("nome_funcao", "—")
+    matricula = info_atual.get("matricula", "—")
+    setor = info_atual.get("setor", "—")
+    status = info_atual.get("status", "ATIVO")
+    nome_colab = mapa_nomes_colabs.get(colab_sel_id, "—")
+    admissao_str = info_atual.get("admissao", "—")
+
+    resumo_colab = {
+        "colaborador": nome_colab,
+        "matricula": matricula,
+        "funcao": nome_funcao,
+        "setor": setor,
+        "status": status,
+        "admissao": admissao_str,
+    }
 
     with st.container(border=True):
         c1, c2, c3, c4, c5 = st.columns(5)
@@ -1236,6 +1612,27 @@ def render_relatorio_colaborador() -> None:
         c5.markdown(
             f"**Status:**  \n🟢 {status}" if _normalizar(status) == "ativo" else f"**Status:**  \n{status}"
         )
+
+    # Recibo recém-gerado em uma entrega (fica disponível para baixar/imprimir e marca como IMPRESSO)
+    ultimo_rec = st.session_state.get("ultimo_recibo_gerado")
+    if isinstance(ultimo_rec, dict) and ultimo_rec.get("pdf_bytes"):
+        with st.container(border=True):
+            r1, r2, r3 = st.columns([3, 1.5, 1.2])
+            r1.markdown(f"🧾 **{ultimo_rec.get('titulo', 'Recibo de Entrega')}**")
+            if r2.download_button(
+                label="🖨️ Imprimir / Baixar Recibo",
+                data=ultimo_rec["pdf_bytes"],
+                file_name=ultimo_rec.get("nome_arquivo", "recibo_entrega.pdf"),
+                mime="application/pdf",
+                key="btn_imprimir_recibo_recente",
+                use_container_width=True,
+            ):
+                _marcar_status_impressao(supabase, ultimo_rec.get("troca_raw") or {"id": ultimo_rec.get("troca_id")}, "IMPRESSO")
+                _limpar_cache()
+                st.rerun()
+            if r3.button("✖ Fechar", key="btn_fechar_recibo_recente", use_container_width=True):
+                st.session_state.pop("ultimo_recibo_gerado", None)
+                st.rerun()
 
     req_funcao = _obter_requisito_funcao(funcao_requisitos, funcao_id, nome_funcao)
     refs_epi = _coletar_refs_por_palavra_chave(req_funcao, ("epi",))
@@ -1256,9 +1653,7 @@ def render_relatorio_colaborador() -> None:
         mapa_epis,
         mapa_uniformes,
         mapa_tipos_ex,
-        funcao_id=funcao_id,
-        nome_funcao=nome_funcao,
-        refs_trein=refs_trein,
+        setor_colab=setor,
     )
     trocas_do_colab = [
         t for t in historico_trocas if str(t.get("colaborador_id") or "").strip() == colab_sel_id
@@ -1269,12 +1664,11 @@ def render_relatorio_colaborador() -> None:
 
     tab1, tab2, tab3 = st.tabs([
         "👤 Visão por Colaborador",
-        "🕒 Histórico do Colaborador (PDF)",
+        "🕒 Histórico do Colaborador (PDF e Recibos)",
         "📊 Relatório por Período",
     ])
 
     with tab1:
-        # ---------------- EPIs ----------------
         st.subheader("🥽 EPIs")
         epis_req = _resolver_itens_catalogo(
             refs_epi, epis, ("descricao", "nome_epi", "codigo_sku", "numero_ca")
@@ -1326,17 +1720,16 @@ def render_relatorio_colaborador() -> None:
                     if st.session_state.get(chave_modal_epi, False):
                         if hasattr(st, "dialog"):
                             _modal_troca_item_global(
-                                supabase, inventario, "EPI", colab_sel_id, nome_colab, e, qtd_req, dur_dias, _fechar_epi
+                                supabase, inventario, "EPI", colab_sel_id, resumo_colab, e, qtd_req, dur_dias, _fechar_epi
                             )
                         else:
                             with st.container(border=True):
                                 _conteudo_dialog_troca_item(
-                                    supabase, inventario, "EPI", colab_sel_id, nome_colab, e, qtd_req, dur_dias, _fechar_epi
+                                    supabase, inventario, "EPI", colab_sel_id, resumo_colab, e, qtd_req, dur_dias, _fechar_epi
                                 )
         else:
             st.info("NENHUM EPI VINCULADO À FUNÇÃO DESTE COLABORADOR.")
 
-        # ---------------- UNIFORMES ----------------
         st.subheader("👕 Uniformes")
         unis_req = _resolver_itens_catalogo(
             refs_uni, uniformes, ("descricao", "nome", "codigo_sku")
@@ -1390,17 +1783,16 @@ def render_relatorio_colaborador() -> None:
                     if st.session_state.get(chave_modal_u, False):
                         if hasattr(st, "dialog"):
                             _modal_troca_item_global(
-                                supabase, inventario, "UNIFORME", colab_sel_id, nome_colab, u, qtd_req_u, dur_dias_u, _fechar_u
+                                supabase, inventario, "UNIFORME", colab_sel_id, resumo_colab, u, qtd_req_u, dur_dias_u, _fechar_u
                             )
                         else:
                             with st.container(border=True):
                                 _conteudo_dialog_troca_item(
-                                    supabase, inventario, "UNIFORME", colab_sel_id, nome_colab, u, qtd_req_u, dur_dias_u, _fechar_u
+                                    supabase, inventario, "UNIFORME", colab_sel_id, resumo_colab, u, qtd_req_u, dur_dias_u, _fechar_u
                                 )
         else:
             st.info("NENHUM UNIFORME VINCULADO À FUNÇÃO DESTE COLABORADOR.")
 
-        # ---------------- EXAMES ----------------
         st.subheader("📋 Exames")
         exames_req = _resolver_itens_catalogo(
             refs_exame,
@@ -1498,9 +1890,7 @@ def render_relatorio_colaborador() -> None:
         else:
             st.info("NENHUM EXAME VINCULADO À FUNÇÃO DESTE COLABORADOR.")
 
-        # ---------------- TREINAMENTOS ----------------
         st.subheader("🎓 Treinamentos")
-
         trein_vinculados_colab = [
             tr for tr in treinamentos
             if str(tr.get("colaborador_id") or "").strip() == colab_sel_id
@@ -1614,30 +2004,102 @@ def render_relatorio_colaborador() -> None:
     with tab2:
         st.subheader("🕒 Histórico do Colaborador")
         if historico_itens:
-            cols_hist = ["Tipo", "Item", "Data", "Vencimento", "Status", "Detalhes"]
+            cols_hist = ["Tipo", "Item", "Data", "Vencimento", "Status", "Recibo", "Detalhes"]
             df_hist = pd.DataFrame(historico_itens)[[c for c in cols_hist if c in historico_itens[0]]]
             st.dataframe(df_hist, use_container_width=True, hide_index=True)
 
             pdf_bytes = _gerar_pdf_auditoria_bytes(
-                resumo_colab={
-                    "colaborador": nome_colab,
-                    "matricula": matricula,
-                    "funcao": nome_funcao,
-                    "setor": setor,
-                    "status": status,
-                    "admissao": admissao_str,
-                },
+                resumo_colab=resumo_colab,
                 linhas_historico=historico_itens,
             )
 
             nome_arquivo = f"auditoria_sst_{matricula if matricula != '—' else _normalizar(nome_colab).replace(' ', '_')}.pdf"
             st.download_button(
-                label="📥 Baixar Relatório em PDF",
+                label="📥 Baixar Relatório Geral em PDF",
                 data=pdf_bytes,
                 file_name=nome_arquivo,
                 mime="application/pdf",
                 key="btn_baixar_pdf_colab",
             )
+
+            # Recibos individuais por entrega (apenas EPIs e Uniformes; Exames e Treinamentos não têm assinatura)
+            entregas_recibo = [h for h in historico_itens if h.get("_permite_recibo")]
+            st.markdown("---")
+            st.subheader("🧾 Recibos de Entrega por Item (Assinatura do Colaborador)")
+            st.caption(
+                "Disponíveis para impressão a qualquer momento para **EPIs** e **Uniformes** (Exames e Treinamentos não possuem recibo)."
+            )
+
+            if entregas_recibo:
+                for idx_r, ent in enumerate(entregas_recibo):
+                    t_raw = ent.get("_troca_raw") or {}
+                    t_id = str(t_raw.get("id") or idx_r).strip()
+                    cat_r = ent.get("Categoria", "EPIS")
+                    eh_uni_r = cat_r == "UNIFORMES"
+                    dt_ent_r = _parse_data(ent.get("Data")) or date.today()
+                    status_imp_atual = _obter_status_impressao(t_raw)
+                    modelo_salvo = str(t_raw.get("modelo_recibo") or ent.get("_modelo_sugerido") or "PADRAO").upper()
+
+                    with st.container(border=True):
+                        c_info, c_mod, c_act = st.columns([2.6, 1.8, 1.8])
+                        badge_imp = "🖨️ IMPRESSO" if status_imp_atual == "IMPRESSO" else "⏳ PENDENTE"
+                        c_info.markdown(
+                            f"**{ent.get('Item')}** — {ent.get('Data')}  \n"
+                            f"{ent.get('Detalhes')} | **Recibo:** {badge_imp}"
+                        )
+
+                        if not eh_uni_r:
+                            mod_sel = c_mod.selectbox(
+                                "Modelo EPI",
+                                options=["PADRAO", "CAMARA_FRIA"],
+                                index=1 if modelo_salvo == "CAMARA_FRIA" else 0,
+                                format_func=lambda m: "Modelo 2 — Câmara Fria" if m == "CAMARA_FRIA" else "Modelo 1 — EPI Padrão",
+                                key=f"sel_mod_hist_{colab_sel_id}_{t_id}_{idx_r}",
+                            )
+                        else:
+                            mod_sel = "UNIFORME"
+                            c_mod.markdown("**Modelo:**  \nRecibo de Uniforme")
+
+                        pdf_indiv = _gerar_pdf_recibo_entrega_bytes(
+                            categoria="UNIFORME" if eh_uni_r else "EPI",
+                            modelo_epi=mod_sel,
+                            resumo_colab=resumo_colab,
+                            item_nome=str(ent.get("Item") or "ITEM"),
+                            quantidade=int(ent.get("_qtd") or 1),
+                            data_entrega=dt_ent_r,
+                            ca_epi=str(ent.get("_ca") or "—"),
+                            sku_item=str(ent.get("_sku") or "—"),
+                            motivo_obs=str(t_raw.get("motivo") or t_raw.get("observacoes") or ""),
+                        )
+
+                        nome_pdf_indiv = (
+                            f"recibo_{'uniforme' if eh_uni_r else 'epi'}_"
+                            f"{re.sub(r'[^a-zA-Z0-9]', '_', str(ent.get('Item') or 'item'))}_{dt_ent_r.strftime('%Y%m%d')}.pdf"
+                        )
+
+                        if c_act.download_button(
+                            label="🖨️ Imprimir Recibo",
+                            data=pdf_indiv,
+                            file_name=nome_pdf_indiv,
+                            mime="application/pdf",
+                            key=f"dl_recibo_hist_{colab_sel_id}_{t_id}_{idx_r}",
+                            use_container_width=True,
+                        ):
+                            _marcar_status_impressao(supabase, t_raw, "IMPRESSO")
+                            _limpar_cache()
+                            st.rerun()
+
+                        if status_imp_atual == "IMPRESSO":
+                            if c_act.button(
+                                "↩️ Marcar Pendente",
+                                key=f"btn_pend_hist_{colab_sel_id}_{t_id}_{idx_r}",
+                                use_container_width=True,
+                            ):
+                                _marcar_status_impressao(supabase, t_raw, "PENDENTE")
+                                _limpar_cache()
+                                st.rerun()
+            else:
+                st.info("NENHUMA ENTREGA DE EPI OU UNIFORME REGISTRADA PARA GERAÇÃO DE RECIBO.")
         else:
             st.info("NENHUM HISTÓRICO DE TROCA DE EPI / UNIFORME, EXAME OU TREINAMENTO REGISTRADO PARA ESTE COLABORADOR.")
 
@@ -1671,10 +2133,6 @@ def render_relatorio_colaborador() -> None:
             alvos_colab = list(mapa_nomes_colabs.keys()) if colab_per_sel == "TODOS" else [colab_per_sel]
             for cid_alvo in alvos_colab:
                 info_c = mapa_info_colabs.get(cid_alvo, {})
-                req_c = _obter_requisito_funcao(
-                    funcao_requisitos, info_c.get("funcao_id"), info_c.get("nome_funcao", "—")
-                )
-                refs_tr_c = _coletar_refs_por_palavra_chave(req_c, ("trein", "curso", "nr"))
                 base_periodo.extend(
                     _montar_historico_colaborador(
                         cid_alvo,
@@ -1685,9 +2143,7 @@ def render_relatorio_colaborador() -> None:
                         mapa_epis,
                         mapa_uniformes,
                         mapa_tipos_ex,
-                        funcao_id=info_c.get("funcao_id"),
-                        nome_funcao=info_c.get("nome_funcao", "—"),
-                        refs_trein=refs_tr_c,
+                        setor_colab=info_c.get("setor", "—"),
                     )
                 )
 
@@ -1704,7 +2160,7 @@ def render_relatorio_colaborador() -> None:
                     filtrados_periodo.append(h)
 
             if filtrados_periodo:
-                cols_per = ["Colaborador", "Categoria", "Tipo", "Item", "Data", "Vencimento", "Status", "Detalhes"]
+                cols_per = ["Colaborador", "Categoria", "Tipo", "Item", "Data", "Vencimento", "Status", "Recibo", "Detalhes"]
                 df_per = pd.DataFrame(filtrados_periodo)[[c for c in cols_per if c in filtrados_periodo[0]]]
                 st.dataframe(df_per, use_container_width=True, hide_index=True)
             else:
