@@ -5,7 +5,7 @@ import streamlit as st
 from database import get_supabase
 from ui_components import render_cabecalho_modulo
 
-COLUNAS_OCULTAS_TABELA = {"id", "created_at", "updated_at", "deleted_at"}
+COLUNAS_OCULTAS_TABELA = {"id", "created_at", "updated_at", "deleted_at", "validade_meses", "periodicidade_meses"}
 TIPOS_UNIFORME_PADRAO = [
     "CAMISA",
     "CALÇA",
@@ -157,7 +157,7 @@ def render_uniformes() -> None:
             dados_limpos = _filtrar_colunas_exibicao(dados)
             df = pd.DataFrame(dados_limpos)
             for col in df.columns:
-                if col not in ("durabilidade_dias", "validade_meses", "periodicidade_meses", "ativo"):
+                if col not in ("durabilidade_dias", "ativo"):
                     df[col] = df[col].map(lambda v: _para_maiusculo(v) if isinstance(v, str) else v)
             if "ativo" in df.columns:
                 df["ativo"] = df["ativo"].map(lambda v: "ATIVO" if bool(v) else "INATIVO")
@@ -171,7 +171,6 @@ def render_uniformes() -> None:
                 "modelo": "Modelo",
                 "setor": "Setor",
                 "durabilidade_dias": "Durabilidade (Dias)",
-                "validade_meses": "Validade (Meses)",
                 "codigo_sku": "SKU",
                 "ativo": "Status",
             }
@@ -230,7 +229,7 @@ def render_uniformes() -> None:
                     placeholder="EX: RECEBIMENTO, PORTARIA",
                 )
 
-            c7, c8, c9 = st.columns(3)
+            c7, c8 = st.columns(2)
             with c7:
                 durabilidade_dias = st.number_input(
                     "Período de Troca / Durabilidade (dias) *",
@@ -239,13 +238,6 @@ def render_uniformes() -> None:
                     step=1,
                 )
             with c8:
-                validade_meses = st.number_input(
-                    "Validade Referência (meses)",
-                    min_value=1,
-                    value=6,
-                    step=1,
-                )
-            with c9:
                 codigo_sku = st.text_input(
                     "Código SKU / Referência",
                     placeholder="EX: UNI-CAM-M-01",
@@ -298,8 +290,6 @@ def render_uniformes() -> None:
                             "modelo": modelo_limpo,
                             "setor": setor_limpo,
                             "durabilidade_dias": int(durabilidade_dias),
-                            "validade_meses": int(validade_meses),
-                            "periodicidade_meses": int(validade_meses),
                             "codigo_sku": _para_maiusculo(codigo_sku),
                             "ativo": bool(ativo),
                         }
