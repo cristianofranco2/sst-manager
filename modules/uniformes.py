@@ -119,7 +119,6 @@ def _registrar_no_inventario(supabase, uniforme_id, nome_limpo: str, sku_limpo: 
         return
     payload_inv = {
         "uniforme_id": uniforme_id,
-        "item_id": uniforme_id,
         "tipo_item": "UNIFORME",
         "codigo_lote": f"CAD-{str(uniforme_id)[:8].upper()}",
         "quantidade_disponivel": 0,
