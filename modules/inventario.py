@@ -88,32 +88,19 @@ def _resolver_item_lote(
     tipo_item_raw = _normalizar_texto(lote.get("tipo_item") or lote.get("categoria") or "")
     uid = str(lote.get("uniforme_id") or "").strip()
     eid = str(lote.get("epi_id") or "").strip()
-    iid = str(lote.get("item_id") or "").strip()
 
-    if tipo_item_raw in ("uniforme", "uniformes"):
-        alvo_u = uid or iid
+    if tipo_item_raw in ("uniforme", "uniformes") or uid:
+        alvo_u = uid
         if alvo_u and alvo_u in mapa_uniformes:
             return "UNIFORME", f"UNIFORME::{alvo_u}", mapa_uniformes[alvo_u]
-
-    if uid and uid in mapa_uniformes:
-        return "UNIFORME", f"UNIFORME::{uid}", mapa_uniformes[uid]
+        if alvo_u:
+            return "UNIFORME", f"UNIFORME::{alvo_u}", {"id": alvo_u}
 
     if eid and eid in mapa_epis:
         return "EPI", f"EPI::{eid}", mapa_epis[eid]
 
-    if iid and iid in mapa_uniformes and not eid:
-        return "UNIFORME", f"UNIFORME::{iid}", mapa_uniformes[iid]
-
-    if iid and iid in mapa_epis:
-        return "EPI", f"EPI::{iid}", mapa_epis[iid]
-
     if eid:
         return "EPI", f"EPI::{eid}", {"id": eid}
-    if uid:
-        return "UNIFORME", f"UNIFORME::{uid}", {"id": uid}
-    if iid:
-        rot = "UNIFORME" if "unif" in tipo_item_raw else "EPI"
-        return rot, f"{rot}::{iid}", {"id": iid}
 
     return "EPI", f"LOTE::{lote.get('id')}", {}
 
@@ -149,10 +136,15 @@ def _extrair_coluna_pgrst204(msg: str) -> str | None:
 
 
 def _inserir_inventario_com_fallback(supabase, payload: dict):
-    dados = _para_maiusculo(dict(payload))
+    dados = dict(payload)
     for _ in range(25):
+        dados_envio = _para_maiusculo(dict(dados))
         try:
-            res = supabase.table("inventario_epi").insert(dados).execute()
+            res = supabase.table("inventario_epi").insert(dados_envio).execute()
+            if getattr(res, "data", None) is not None and len(res.data) == 0:
+                raise RuntimeError(
+                    "O Supabase não retornou dados ao inserir em 'inventario_epi' (verifique políticas RLS de INSERT)."
+                )
             return res
         except Exception as e:
             msg = str(e)
@@ -161,7 +153,7 @@ def _inserir_inventario_com_fallback(supabase, payload: dict):
                 dados.pop(col_invalida)
                 continue
             raise
-    return supabase.table("inventario_epi").insert(dados).execute()
+    return supabase.table("inventario_epi").insert(_para_maiusculo(dict(dados))).execute()
 
 
 def _atualizar_saldo_lote_com_fallback(supabase, lote_id, novo_saldo: int, lote_atual: dict, motivo: str):
@@ -409,7 +401,6 @@ def render_inventario() -> None:
                         cat_sel, id_sel = item_sel_chave.split("::", 1)
                         payload = {
                             "tipo_item": cat_sel,
-                            "item_id": id_sel,
                             "codigo_lote": (codigo_lote.strip() or f"ENT-{data_entrada.strftime('%Y%m%d')}").upper(),
                             "quantidade_disponivel": int(quantidade_entrada),
                             "quantidade": int(quantidade_entrada),
