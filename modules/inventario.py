@@ -157,7 +157,7 @@ def _inserir_inventario_com_fallback(supabase, payload: dict):
         except Exception as e:
             msg = str(e)
             col_invalida = _extrair_coluna_pgrst204(msg)
-            if col_invalida and col_invalida in dados and col_invalida not in ("epi_id", "uniforme_id", "item_id"):
+            if col_invalida and col_invalida in dados and col_invalida not in ("epi_id", "uniforme_id"):
                 dados.pop(col_invalida)
                 continue
             raise
@@ -238,7 +238,7 @@ def render_inventario() -> None:
     saldos_por_chave: dict[str, int] = {}
     qtd_registros_por_chave: dict[str, int] = {}
     for lote in lotes:
-        cat_l, chave_l, _ = _resolver_item_lote(lote, mapa_epis, mapa_uniformes)
+        _, chave_l, _ = _resolver_item_lote(lote, mapa_epis, mapa_uniformes)
         if not chave_l:
             continue
         qtd = _obter_qtd_lote(lote)
