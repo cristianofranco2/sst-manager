@@ -5,7 +5,15 @@ import streamlit as st
 from database import get_supabase
 from ui_components import render_cabecalho_modulo
 
-COLUNAS_OCULTAS_TABELA = {"id", "created_at", "updated_at", "deleted_at", "validade_meses", "periodicidade_meses"}
+COLUNAS_OCULTAS_TABELA = {
+    "id",
+    "created_at",
+    "updated_at",
+    "deleted_at",
+    "nome",
+    "validade_meses",
+    "periodicidade_meses",
+}
 TIPOS_UNIFORME_PADRAO = [
     "CAMISA",
     "CALÇA",
@@ -163,7 +171,6 @@ def render_uniformes() -> None:
                 df["ativo"] = df["ativo"].map(lambda v: "ATIVO" if bool(v) else "INATIVO")
 
             mapa_colunas = {
-                "nome": "Uniforme",
                 "descricao": "Descrição",
                 "tipo": "Tipo",
                 "tamanho": "Tamanho",
@@ -318,3 +325,4 @@ def render_uniformes() -> None:
 
 
 render_cadastro_uniformes = render_uniformes
+```[cite: 11]
