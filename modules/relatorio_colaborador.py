@@ -158,21 +158,11 @@ def _lote_pertence_ao_item(lote: dict, categoria_item: str, item_id: str) -> boo
     tipo_l = _normalizar(lote.get("tipo_item") or lote.get("categoria") or "")
     eid = str(lote.get("epi_id") or "").strip()
     uid = str(lote.get("uniforme_id") or "").strip()
-    iid = str(lote.get("item_id") or "").strip()
 
     if cat == "uniforme":
-        if uid == alvo_id:
-            return True
-        if iid == alvo_id and (tipo_l in ("uniforme", "uniformes") or not eid):
-            return True
-        return False
+        return uid == alvo_id
 
-    # Padrão EPI
-    if eid == alvo_id:
-        return True
-    if iid == alvo_id and not uid and tipo_l not in ("uniforme", "uniformes"):
-        return True
-    return False
+    return eid == alvo_id and not uid and tipo_l not in ("uniforme", "uniformes")
 
 
 def _saldo_disponivel_item(inventario: list[dict], categoria_item: str, item_id: str) -> int:
@@ -516,13 +506,10 @@ def _montar_historico_colaborador(
         tipo_mov = _normalizar(t.get("tipo_item") or t.get("categoria") or "")
         uid = str(t.get("uniforme_id") or "").strip()
         eid = str(t.get("epi_id") or "").strip()
-        iid = str(t.get("item_id") or "").strip()
 
-        eh_uniforme = (tipo_mov in ("uniforme", "uniformes")) or bool(uid) or (
-            not eid and iid and iid in mapa_uniformes
-        )
+        eh_uniforme = (tipo_mov in ("uniforme", "uniformes")) or bool(uid)
         if eh_uniforme:
-            u_obj = mapa_uniformes.get(uid or iid, {})
+            u_obj = mapa_uniformes.get(uid, {})
             nome_u = str(u_obj.get("descricao") or u_obj.get("nome") or "UNIFORME").strip().upper()
             tam_u = str(u_obj.get("tamanho") or "").strip().upper()
             rotulo_item = f"{nome_u} ({tam_u})" if tam_u else nome_u
@@ -544,7 +531,7 @@ def _montar_historico_colaborador(
                 "Detalhes": det_u,
             })
         else:
-            ep = mapa_epis.get(eid or iid, {})
+            ep = mapa_epis.get(eid, {})
             nome_e = str(ep.get("descricao") or ep.get("nome_epi") or ep.get("nome") or "EPI").strip().upper()
             dt_entrega_raw = t.get("data_entrega") or t.get("data_troca") or t.get("created_at")
             dt_entrega = _parse_data(dt_entrega_raw)
@@ -1016,7 +1003,6 @@ def _conteudo_dialog_troca_item(
             payload_troca = {
                 "colaborador_id": colab_sel_id,
                 "tipo_item": rotulo_cat,
-                "item_id": item_dict.get("id"),
                 "inventario_id": lote_id,
                 "quantidade": int(qtd_troca),
                 "data_troca": str(data_troca),
