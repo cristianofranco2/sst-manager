@@ -7,8 +7,12 @@ def _carregar_funcao(modulos_candidatos: list[str], nomes_funcao: list[str]):
         try:
             modulo = importlib.import_module(mod_name)
             for fn_name in nomes_funcao:
-                if hasattr(modulo, fn_name):
+                if hasattr(modulo, fn_name) and callable(getattr(modulo, fn_name)):
                     return getattr(modulo, fn_name), None
+            # Fallback: pega qualquer função pública começando com render_
+            for attr_name in dir(modulo):
+                if attr_name.startswith("render_") and callable(getattr(modulo, attr_name)):
+                    return getattr(modulo, attr_name), None
         except ModuleNotFoundError:
             continue
         except Exception as e:
@@ -17,25 +21,20 @@ def _carregar_funcao(modulos_candidatos: list[str], nomes_funcao: list[str]):
 
 
 render_relatorio_colaborador, err_rel = _carregar_funcao(
-    [
-        "modules.relatorio_colaborador",
-        "relatorio_colaborador",
-        "modules.relatorio_colaborador (2)",
-        "relatorio_colaborador (2)",
-    ],
+    ["modules.relatorio_colaborador", "relatorio_colaborador"],
     ["render_relatorio_colaborador", "render_relatorios"],
 )
 render_agrupamento_cargo, err_cargo_rel = _carregar_funcao(
-    ["modules.agrupamento_cargo", "agrupamento_cargo", "modules.relatorio_cargo", "relatorio_cargo"],
-    ["render_agrupamento_cargo", "render_relatorio_cargo", "render_agrupamento_por_cargo"],
+    ["modules.matriz_funcao", "modules.funcoes", "matriz_funcao", "funcoes"],
+    ["render_matriz_funcao", "render_agrupamento_cargo", "render_relatorio_cargo", "render_funcoes"],
 )
 render_inventario, err_inv = _carregar_funcao(
     ["modules.inventario", "inventario"],
     ["render_inventario"],
 )
 render_cargos, err_cargos = _carregar_funcao(
-    ["modules.cargos", "cargos", "modules.funcoes", "funcoes"],
-    ["render_cargos", "render_funcoes", "render_cadastro_cargos"],
+    ["modules.funcoes", "funcoes"],
+    ["render_funcoes", "render_cargos", "render_cadastro_cargos"],
 )
 render_colaboradores, err_colab = _carregar_funcao(
     ["modules.colaboradores", "colaboradores"],
@@ -50,8 +49,8 @@ render_uniformes, err_uni = _carregar_funcao(
     ["render_uniformes", "render_cadastro_uniformes"],
 )
 render_exames, err_exames = _carregar_funcao(
-    ["modules.exames", "exames"],
-    ["render_exames", "render_cadastro_exames"],
+    ["modules.tipos_exames", "tipos_exames"],
+    ["render_tipos_exames", "render_exames", "render_cadastro_exames"],
 )
 render_treinamentos, err_trein = _carregar_funcao(
     ["modules.treinamentos", "treinamentos"],
@@ -137,10 +136,14 @@ if "modulo_ativo" not in st.session_state or st.session_state["modulo_ativo"] no
     st.session_state["modulo_ativo"] = "📄 Relatório por Colaborador"
 
 
-def _selecionar_modulo(grupo_key: str) -> None:
+def _selecionar_modulo(grupo_key: str, total_grupos: int) -> None:
     valor = st.session_state.get(grupo_key)
     if valor:
         st.session_state["modulo_ativo"] = valor
+        for i in range(total_grupos):
+            chave_outro = f"radio_grupo_{i}"
+            if chave_outro != grupo_key and chave_outro in st.session_state:
+                st.session_state[chave_outro] = None
 
 
 with st.sidebar:
@@ -148,6 +151,7 @@ with st.sidebar:
     st.markdown('<div class="sst-brand-sub">Indaiatuba - SP</div>', unsafe_allow_html=True)
     st.divider()
 
+    total_grupos = len(GRUPOS_MENU)
     for idx, (nome_grupo, opcoes_grupo) in enumerate(GRUPOS_MENU.items()):
         st.markdown(f'<div class="sst-menu-grupo">{nome_grupo}</div>', unsafe_allow_html=True)
         modulo_atual = st.session_state["modulo_ativo"]
@@ -160,7 +164,7 @@ with st.sidebar:
             key=f"radio_grupo_{idx}",
             label_visibility="collapsed",
             on_change=_selecionar_modulo,
-            args=(f"radio_grupo_{idx}",),
+            args=(f"radio_grupo_{idx}", total_grupos),
         )
 
 
