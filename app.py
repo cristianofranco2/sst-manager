@@ -1,17 +1,62 @@
+import importlib
 import streamlit as st
 
-# Importações dos módulos existentes (ajuste os nomes se necessário)
-from relatorio_colaborador import render_relatorio_colaborador
-from inventario import render_inventario
-from uniformes import render_uniformes
 
-# Se os demais módulos tiverem outras funções, importe aqui:
-# from cargos import render_cargos
-# from colaboradores import render_colaboradores
-# from epis import render_epis
-# from exames import render_exames
-# from treinamentos import render_treinamentos
-# from agrupamento_cargo import render_agrupamento_cargo
+def _carregar_funcao(modulos_candidatos: list[str], nomes_funcao: list[str]):
+    for mod_name in modulos_candidatos:
+        try:
+            modulo = importlib.import_module(mod_name)
+            for fn_name in nomes_funcao:
+                if hasattr(modulo, fn_name):
+                    return getattr(modulo, fn_name), None
+        except ModuleNotFoundError:
+            continue
+        except Exception as e:
+            return None, f"Erro ao importar '{mod_name}': {e}"
+    return None, f"Módulo não encontrado entre: {', '.join(modulos_candidatos)}"
+
+
+render_relatorio_colaborador, err_rel = _carregar_funcao(
+    [
+        "modules.relatorio_colaborador",
+        "relatorio_colaborador",
+        "modules.relatorio_colaborador (2)",
+        "relatorio_colaborador (2)",
+    ],
+    ["render_relatorio_colaborador", "render_relatorios"],
+)
+render_agrupamento_cargo, err_cargo_rel = _carregar_funcao(
+    ["modules.agrupamento_cargo", "agrupamento_cargo", "modules.relatorio_cargo", "relatorio_cargo"],
+    ["render_agrupamento_cargo", "render_relatorio_cargo", "render_agrupamento_por_cargo"],
+)
+render_inventario, err_inv = _carregar_funcao(
+    ["modules.inventario", "inventario"],
+    ["render_inventario"],
+)
+render_cargos, err_cargos = _carregar_funcao(
+    ["modules.cargos", "cargos", "modules.funcoes", "funcoes"],
+    ["render_cargos", "render_funcoes", "render_cadastro_cargos"],
+)
+render_colaboradores, err_colab = _carregar_funcao(
+    ["modules.colaboradores", "colaboradores"],
+    ["render_colaboradores", "render_cadastro_colaboradores"],
+)
+render_epis, err_epis = _carregar_funcao(
+    ["modules.epis", "epis"],
+    ["render_epis", "render_cadastro_epis"],
+)
+render_uniformes, err_uni = _carregar_funcao(
+    ["modules.uniformes", "uniformes"],
+    ["render_uniformes", "render_cadastro_uniformes"],
+)
+render_exames, err_exames = _carregar_funcao(
+    ["modules.exames", "exames"],
+    ["render_exames", "render_cadastro_exames"],
+)
+render_treinamentos, err_trein = _carregar_funcao(
+    ["modules.treinamentos", "treinamentos"],
+    ["render_treinamentos", "render_cadastro_treinamentos"],
+)
 
 st.set_page_config(
     page_title="Gestor SST — Indaiatuba - SP",
@@ -19,7 +64,6 @@ st.set_page_config(
     layout="wide",
 )
 
-# Estilo visual amigável para a barra lateral
 st.markdown(
     """
     <style>
@@ -45,11 +89,11 @@ st.markdown(
             font-weight: 700;
             letter-spacing: 0.06em;
             text-transform: uppercase;
-            color: #475569;
+            color: #334155;
             background-color: #e2e8f0;
-            padding: 0.28rem 0.55rem;
+            padding: 0.3rem 0.6rem;
             border-radius: 6px;
-            margin-top: 0.65rem;
+            margin-top: 0.75rem;
             margin-bottom: 0.35rem;
         }
         div[data-testid="stSidebar"] div[role="radiogroup"] > label {
@@ -122,11 +166,23 @@ with st.sidebar:
 
 modulo_selecionado = st.session_state["modulo_ativo"]
 
-if modulo_selecionado == "📄 Relatório por Colaborador":
-    render_relatorio_colaborador()
-elif modulo_selecionado == "📦 Controle de Inventário":
-    render_inventario()
-elif modulo_selecionado == "👕 Uniformes":
-    render_uniformes()
+ROTAS = {
+    "📄 Relatório por Colaborador": (render_relatorio_colaborador, err_rel),
+    "🧩 Agrupamento por Cargo": (render_agrupamento_cargo, err_cargo_rel),
+    "📦 Controle de Inventário": (render_inventario, err_inv),
+    "💼 Cargos": (render_cargos, err_cargos),
+    "👥 Colaboradores": (render_colaboradores, err_colab),
+    "🥽 EPIs": (render_epis, err_epis),
+    "👕 Uniformes": (render_uniformes, err_uni),
+    "📋 Exames": (render_exames, err_exames),
+    "🎓 Treinamentos": (render_treinamentos, err_trein),
+}
+
+func_render, erro_import = ROTAS.get(modulo_selecionado, (None, None))
+
+if callable(func_render):
+    func_render()
+elif erro_import:
+    st.warning(f"Não foi possível carregar o módulo **{modulo_selecionado}**: {erro_import}")
 else:
-    st.info(f"Módulo selecionado: **{modulo_selecionado}**. Conecte aqui a função correspondente do seu projeto.")
+    st.info(f"Módulo selecionado: **{modulo_selecionado}**.")
