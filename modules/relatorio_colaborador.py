@@ -138,7 +138,7 @@ def _extrair_coluna_pgrst204(msg: str) -> str | None:
 
 def _executar_insert_fallback(supabase, tabela: str, payload: dict, obrigatorias: set[str]):
     dados = _para_maiusculo(dict(payload))
-    for _ in range(20):
+    for _ in range(25):
         try:
             return supabase.table(tabela).insert(dados).execute()
         except Exception as e:
@@ -150,31 +150,67 @@ def _executar_insert_fallback(supabase, tabela: str, payload: dict, obrigatorias
     return supabase.table(tabela).insert(dados).execute()
 
 
-def _consumir_inventario_epi(supabase, inventario: list[dict], epi_id, qtd_consumir: int) -> tuple[bool, str, int | None]:
+def _lote_pertence_ao_item(lote: dict, categoria_item: str, item_id: str) -> bool:
+    alvo_id = str(item_id or "").strip()
+    if not alvo_id:
+        return False
+    cat = _normalizar(categoria_item)
+    tipo_l = _normalizar(lote.get("tipo_item") or lote.get("categoria") or "")
+    eid = str(lote.get("epi_id") or "").strip()
+    uid = str(lote.get("uniforme_id") or "").strip()
+    iid = str(lote.get("item_id") or "").strip()
+
+    if cat == "uniforme":
+        if uid == alvo_id:
+            return True
+        if iid == alvo_id and (tipo_l in ("uniforme", "uniformes") or not eid):
+            return True
+        return False
+
+    # Padrão EPI
+    if eid == alvo_id:
+        return True
+    if iid == alvo_id and not uid and tipo_l not in ("uniforme", "uniformes"):
+        return True
+    return False
+
+
+def _saldo_disponivel_item(inventario: list[dict], categoria_item: str, item_id: str) -> int:
+    return sum(
+        max(0, _obter_qtd_lote(inv))
+        for inv in inventario
+        if inv.get("id") is not None and _lote_pertence_ao_item(inv, categoria_item, item_id)
+    )
+
+
+def _consumir_inventario_item(
+    supabase, inventario: list[dict], categoria_item: str, item_id, qtd_consumir: int
+) -> tuple[bool, str, int | None]:
     """
-    Consome qtd_consumir do saldo de inventario_epi para o epi_id informado.
+    Consome qtd_consumir do saldo de inventario_epi para o EPI ou Uniforme informado.
     Retorna (sucesso, mensagem, lote_id_usado).
     """
-    eid_alvo = str(epi_id or "").strip()
-    if not eid_alvo:
-        return False, "EPI SEM ID VÁLIDO NO CATÁLOGO.", None
+    id_alvo = str(item_id or "").strip()
+    rotulo_cat = "UNIFORME" if _normalizar(categoria_item) == "uniforme" else "EPI"
+    if not id_alvo:
+        return False, f"{rotulo_cat} SEM ID VÁLIDO NO CATÁLOGO.", None
 
-    lotes_epi = [
+    lotes_item = [
         inv for inv in inventario
-        if str(inv.get("epi_id") or "").strip() == eid_alvo and inv.get("id") is not None
+        if inv.get("id") is not None and _lote_pertence_ao_item(inv, categoria_item, id_alvo)
     ]
-    saldo_total = sum(max(0, _obter_qtd_lote(inv)) for inv in lotes_epi)
+    saldo_total = sum(max(0, _obter_qtd_lote(inv)) for inv in lotes_item)
     if saldo_total < int(qtd_consumir):
         return (
             False,
-            f"SALDO INSUFICIENTE NO INVENTÁRIO (DISPONÍVEL: {saldo_total} UN. | SOLICITADO: {int(qtd_consumir)} UN.).",
+            f"SALDO INSUFICIENTE NO INVENTÁRIO PARA {rotulo_cat} (DISPONÍVEL: {saldo_total} UN. | SOLICITADO: {int(qtd_consumir)} UN.).",
             None,
         )
 
     restante = int(qtd_consumir)
     lote_principal_id = None
 
-    for inv in lotes_epi:
+    for inv in lotes_item:
         if restante <= 0:
             break
         lid = inv.get("id")
@@ -258,6 +294,7 @@ def _extrair_mapa_referencias(valor) -> dict[str, int | None]:
                 ref = str(
                     item.get("id")
                     or item.get("epi_id")
+                    or item.get("uniforme_id")
                     or item.get("exame_id")
                     or item.get("tipo_exame_id")
                     or item.get("treinamento_id")
@@ -432,9 +469,9 @@ def _nome_treinamento(reg: dict) -> str:
     return "—"
 
 
-def _durabilidade_dias_epi(epi: dict) -> int:
+def _durabilidade_dias_item(item: dict) -> int:
     for campo in ("durabilidade_dias", "durabilidade", "validade_dias", "dias_durabilidade"):
-        val = epi.get(campo)
+        val = item.get(campo)
         if val is not None and str(val).strip() != "":
             try:
                 dias = int(float(val))
@@ -465,6 +502,7 @@ def _montar_historico_colaborador(
     exames_colab: list[dict],
     treinamentos: list[dict],
     mapa_epis: dict[str, dict],
+    mapa_uniformes: dict[str, dict],
     mapa_tipos_ex: dict[str, dict],
     funcao_id: str | None = None,
     nome_funcao: str = "—",
@@ -475,25 +513,56 @@ def _montar_historico_colaborador(
     for t in historico_trocas:
         if str(t.get("colaborador_id") or "").strip() != colab_id:
             continue
-        ep = mapa_epis.get(str(t.get("epi_id") or "").strip(), {})
-        nome_e = str(ep.get("descricao") or ep.get("nome_epi") or ep.get("nome") or "EPI").strip().upper()
-        dt_entrega_raw = t.get("data_entrega") or t.get("data_troca") or t.get("created_at")
-        dt_entrega = _parse_data(dt_entrega_raw)
-        dur_dias = _durabilidade_dias_epi(ep)
-        dt_venc_epi = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else None
-        bol_epi, rot_epi = _indicador_vencimento(dt_venc_epi)
-        obs_t = str(t.get("motivo") or t.get("observacoes") or "").strip().upper()
-        det_t = f"QTD: {t.get('quantidade') or 1} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
-        itens.append({
-            "Colaborador": nome_colab,
-            "Categoria": "EPIS",
-            "Tipo": "TROCA DE EPI",
-            "Item": nome_e,
-            "Data": _formatar_data_br(dt_entrega),
-            "Vencimento": _formatar_data_br(dt_venc_epi),
-            "Status": f"{bol_epi} {rot_epi}",
-            "Detalhes": det_t,
-        })
+        tipo_mov = _normalizar(t.get("tipo_item") or t.get("categoria") or "")
+        uid = str(t.get("uniforme_id") or "").strip()
+        eid = str(t.get("epi_id") or "").strip()
+        iid = str(t.get("item_id") or "").strip()
+
+        eh_uniforme = (tipo_mov in ("uniforme", "uniformes")) or bool(uid) or (
+            not eid and iid and iid in mapa_uniformes
+        )
+        if eh_uniforme:
+            u_obj = mapa_uniformes.get(uid or iid, {})
+            nome_u = str(u_obj.get("descricao") or u_obj.get("nome") or "UNIFORME").strip().upper()
+            tam_u = str(u_obj.get("tamanho") or "").strip().upper()
+            rotulo_item = f"{nome_u} ({tam_u})" if tam_u else nome_u
+            dt_entrega_raw = t.get("data_entrega") or t.get("data_troca") or t.get("created_at")
+            dt_entrega = _parse_data(dt_entrega_raw)
+            dur_dias = _durabilidade_dias_item(u_obj)
+            dt_venc_u = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else None
+            bol_u, rot_u = _indicador_vencimento(dt_venc_u)
+            obs_u = str(t.get("motivo") or t.get("observacoes") or "").strip().upper()
+            det_u = f"QTD: {t.get('quantidade') or 1} | DUR.: {dur_dias} DIAS" + (f" — {obs_u}" if obs_u else "")
+            itens.append({
+                "Colaborador": nome_colab,
+                "Categoria": "UNIFORMES",
+                "Tipo": "TROCA DE UNIFORME",
+                "Item": rotulo_item,
+                "Data": _formatar_data_br(dt_entrega),
+                "Vencimento": _formatar_data_br(dt_venc_u),
+                "Status": f"{bol_u} {rot_u}",
+                "Detalhes": det_u,
+            })
+        else:
+            ep = mapa_epis.get(eid or iid, {})
+            nome_e = str(ep.get("descricao") or ep.get("nome_epi") or ep.get("nome") or "EPI").strip().upper()
+            dt_entrega_raw = t.get("data_entrega") or t.get("data_troca") or t.get("created_at")
+            dt_entrega = _parse_data(dt_entrega_raw)
+            dur_dias = _durabilidade_dias_item(ep)
+            dt_venc_epi = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else None
+            bol_epi, rot_epi = _indicador_vencimento(dt_venc_epi)
+            obs_t = str(t.get("motivo") or t.get("observacoes") or "").strip().upper()
+            det_t = f"QTD: {t.get('quantidade') or 1} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
+            itens.append({
+                "Colaborador": nome_colab,
+                "Categoria": "EPIS",
+                "Tipo": "TROCA DE EPI",
+                "Item": nome_e,
+                "Data": _formatar_data_br(dt_entrega),
+                "Vencimento": _formatar_data_br(dt_venc_epi),
+                "Status": f"{bol_epi} {rot_epi}",
+                "Detalhes": det_t,
+            })
 
     for ex in exames_colab:
         if str(ex.get("colaborador_id") or "").strip() != colab_id:
@@ -517,7 +586,6 @@ def _montar_historico_colaborador(
             "Detalhes": det_ex,
         })
 
-    # Treinamentos concluídos/renovados diretamente vinculados ao colaborador
     for tr in treinamentos:
         tr_cid = str(tr.get("colaborador_id") or "").strip()
         if not tr_cid or tr_cid != colab_id:
@@ -546,7 +614,6 @@ def _montar_historico_colaborador(
 
 
 def _texto_pdf_seguro(texto: str) -> str:
-    """Remove acentos e caracteres não-ASCII para renderização limpa em fontes PDF padrão."""
     s = str(texto or "")
     s = s.replace("—", "-").replace("–", "-")
     nfkd = unicodedata.normalize("NFKD", s)
@@ -589,7 +656,6 @@ def _quebrar_linhas(texto: str, max_chars: int) -> list[str]:
 
 
 def _carregar_logo_rgb_para_pdf() -> tuple[int, int, bytes] | None:
-    """Carrega Logo.png em RGB sobre fundo branco para embutir direto no PDF."""
     if Image is None:
         return None
     for caminho in CAMINHOS_LOGO_CANDIDATOS:
@@ -659,7 +725,7 @@ def _gerar_pdf_auditoria_bytes(resumo_colab: dict, linhas_historico: list[dict])
 
         cmds.append("0.18 0.22 0.28 rg")
         l_sub1 = _quebrar_linhas(
-            "Comprovante de Trocas de EPI e Renovacoes de Exames / Treinamentos (Auditoria / Fiscalizacao)",
+            "Comprovante de Trocas de EPI / Uniforme e Renovacoes de Exames / Treinamentos (Auditoria / Fiscalizacao)",
             72,
         )
         y_sub = top_header_y - 22.0
@@ -882,33 +948,47 @@ def _gerar_pdf_auditoria_bytes(resumo_colab: dict, linhas_historico: list[dict])
     return buf.getvalue()
 
 
-def _conteudo_dialog_troca_epi(
-    supabase, inventario: list[dict], colab_sel_id: str, nome_colab: str, e: dict, qtd_req, dur_dias: int, fechar_cb
+def _conteudo_dialog_troca_item(
+    supabase,
+    inventario: list[dict],
+    categoria_item: str,
+    colab_sel_id: str,
+    nome_colab: str,
+    item_dict: dict,
+    qtd_req,
+    dur_dias: int,
+    fechar_cb,
 ) -> None:
-    nome_epi_str = str(e.get("descricao") or e.get("nome_epi") or e.get("nome") or "EPI").strip().upper()
-    sku_str = str(e.get("codigo_sku") or e.get("sku") or "—").strip().upper()
-    eid_alvo = str(e.get("id") or "").strip()
+    eh_uniforme = _normalizar(categoria_item) == "uniforme"
+    rotulo_cat = "UNIFORME" if eh_uniforme else "EPI"
+    nome_item_str = str(
+        item_dict.get("descricao") or item_dict.get("nome_epi") or item_dict.get("nome") or rotulo_cat
+    ).strip().upper()
+    tam_str = str(item_dict.get("tamanho") or "").strip().upper()
+    nome_exibicao = f"{nome_item_str} ({tam_str})" if (eh_uniforme and tam_str) else nome_item_str
+
+    sku_str = str(item_dict.get("codigo_sku") or item_dict.get("sku") or "—").strip().upper()
+    id_alvo = str(item_dict.get("id") or "").strip()
     hoje_dt = date.today()
 
-    saldo_disp_epi = sum(
-        max(0, _obter_qtd_lote(inv))
-        for inv in inventario
-        if str(inv.get("epi_id") or "").strip() == eid_alvo
+    saldo_disp = _saldo_disponivel_item(inventario, categoria_item, id_alvo)
+    st.caption(
+        f"{rotulo_cat}: **{nome_exibicao}** (SKU: {sku_str}) — Saldo disponível no inventário: **{saldo_disp} UN.**"
     )
-    st.caption(f"EPI: **{nome_epi_str}** (SKU: {sku_str}) — Saldo disponível no inventário: **{saldo_disp_epi} UN.**")
 
+    chave_base = f"{rotulo_cat.lower()}_{colab_sel_id}_{id_alvo}"
     qtd_troca = st.number_input(
-        "Quantidade", min_value=1, value=max(1, int(qtd_req or 1)), step=1, key=f"q_troca_{colab_sel_id}_{eid_alvo}"
+        "Quantidade", min_value=1, value=max(1, int(qtd_req or 1)), step=1, key=f"q_troca_{chave_base}"
     )
     data_troca = st.date_input(
         "Data da Entrega / Troca",
         value=hoje_dt,
         max_value=hoje_dt,
         format="DD/MM/YYYY",
-        key=f"d_troca_{colab_sel_id}_{eid_alvo}",
+        key=f"d_troca_{chave_base}",
     )
     motivo_troca = st.text_input(
-        "Motivo / Obs.", placeholder="EX: TROCA PERIÓDICA", key=f"m_troca_{colab_sel_id}_{eid_alvo}"
+        "Motivo / Obs.", placeholder="EX: TROCA PERIÓDICA", key=f"m_troca_{chave_base}"
     )
     novo_venc_prev = data_troca + timedelta(days=dur_dias)
     st.caption(
@@ -916,19 +996,27 @@ def _conteudo_dialog_troca_epi(
     )
 
     b1, b2 = st.columns(2)
-    if b1.button("✅ Confirmar Troca", key=f"ok_troca_{colab_sel_id}_{eid_alvo}", use_container_width=True):
+    if b1.button("✅ Confirmar Troca", key=f"ok_troca_{chave_base}", use_container_width=True):
         if data_troca > date.today():
             st.error("NÃO É PERMITIDO INFORMAR DATA FUTURA PARA ENTREGA / TROCA.")
             return
         try:
-            ok_inv, msg_inv, lote_id = _consumir_inventario_epi(supabase, inventario, e.get("id"), int(qtd_troca))
+            ok_inv, msg_inv, lote_id = _consumir_inventario_item(
+                supabase, inventario, categoria_item, item_dict.get("id"), int(qtd_troca)
+            )
             if not ok_inv:
-                st.error(msg_inv)
+                fechar_cb()
+                st.session_state["msg_relatorio_colab"] = {
+                    "tipo": "warning",
+                    "texto": msg_inv,
+                }
+                st.rerun()
                 return
 
             payload_troca = {
                 "colaborador_id": colab_sel_id,
-                "epi_id": e.get("id"),
+                "tipo_item": rotulo_cat,
+                "item_id": item_dict.get("id"),
                 "inventario_id": lote_id,
                 "quantidade": int(qtd_troca),
                 "data_troca": str(data_troca),
@@ -937,23 +1025,28 @@ def _conteudo_dialog_troca_epi(
                 "motivo": motivo_troca.strip().upper(),
                 "observacoes": motivo_troca.strip().upper(),
             }
+            if eh_uniforme:
+                payload_troca["uniforme_id"] = item_dict.get("id")
+            else:
+                payload_troca["epi_id"] = item_dict.get("id")
+
             _executar_insert_fallback(
                 supabase,
                 "historico_trocas_epi",
                 payload_troca,
-                obrigatorias={"colaborador_id", "epi_id", "quantidade"},
+                obrigatorias={"colaborador_id", "quantidade"},
             )
             fechar_cb()
             st.session_state["msg_relatorio_colab"] = {
                 "tipo": "success",
-                "texto": f"TROCA DE {nome_epi_str} ({int(qtd_troca)} UN.) REGISTRADA PARA {nome_colab}! {msg_inv}",
+                "texto": f"TROCA DE {nome_exibicao} ({int(qtd_troca)} UN.) REGISTRADA PARA {nome_colab}! {msg_inv}",
             }
             _limpar_cache()
             st.rerun()
         except Exception as err:
             st.error(f"Erro ao registrar troca: {err}")
 
-    if b2.button("❌ Cancelar", key=f"canc_troca_{colab_sel_id}_{eid_alvo}", use_container_width=True):
+    if b2.button("❌ Cancelar", key=f"canc_troca_{chave_base}", use_container_width=True):
         fechar_cb()
         st.rerun()
 
@@ -1037,12 +1130,20 @@ def _conteudo_dialog_renovar(
 
 
 if hasattr(st, "dialog"):
-    @st.dialog("🔄 Trocar EPI")
-    def _modal_troca_epi_global(
-        supabase, inventario: list[dict], colab_sel_id: str, nome_colab: str, e: dict, qtd_req, dur_dias: int, fechar_cb
+    @st.dialog("🔄 Trocar Item")
+    def _modal_troca_item_global(
+        supabase,
+        inventario: list[dict],
+        categoria_item: str,
+        colab_sel_id: str,
+        nome_colab: str,
+        item_dict: dict,
+        qtd_req,
+        dur_dias: int,
+        fechar_cb,
     ) -> None:
-        _conteudo_dialog_troca_epi(
-            supabase, inventario, colab_sel_id, nome_colab, e, qtd_req, dur_dias, fechar_cb
+        _conteudo_dialog_troca_item(
+            supabase, inventario, categoria_item, colab_sel_id, nome_colab, item_dict, qtd_req, dur_dias, fechar_cb
         )
 
     @st.dialog("🔁 Renovar Item")
@@ -1093,6 +1194,7 @@ def render_relatorio_colaborador() -> None:
     cargos = _buscar_tabela("cargos")
     funcao_requisitos = _buscar_tabela("funcao_requisitos")
     epis = _buscar_tabela("epis")
+    uniformes = _buscar_tabela("uniformes")
     inventario = _buscar_tabela("inventario_epi")
     historico_trocas = _buscar_tabela("historico_trocas_epi")
     tipos_exames = _buscar_tabela("tipos_exames")
@@ -1151,10 +1253,12 @@ def render_relatorio_colaborador() -> None:
 
     req_funcao = _obter_requisito_funcao(funcao_requisitos, funcao_id, nome_funcao)
     refs_epi = _coletar_refs_por_palavra_chave(req_funcao, ("epi",))
+    refs_uni = _coletar_refs_por_palavra_chave(req_funcao, ("unif",))
     refs_exame = _coletar_refs_por_palavra_chave(req_funcao, ("exame", "aso"))
     refs_trein = _coletar_refs_por_palavra_chave(req_funcao, ("trein", "curso", "nr"))
 
     mapa_epis = {str(e.get("id") or "").strip(): e for e in epis if e.get("id") is not None}
+    mapa_uniformes = {str(u.get("id") or "").strip(): u for u in uniformes if u.get("id") is not None}
     mapa_tipos_ex = {str(tx.get("id") or "").strip(): tx for tx in tipos_exames if tx.get("id") is not None}
 
     historico_itens = _montar_historico_colaborador(
@@ -1164,6 +1268,7 @@ def render_relatorio_colaborador() -> None:
         exames_colab,
         treinamentos,
         mapa_epis,
+        mapa_uniformes,
         mapa_tipos_ex,
         funcao_id=funcao_id,
         nome_funcao=nome_funcao,
@@ -1192,7 +1297,7 @@ def render_relatorio_colaborador() -> None:
             for idx, e in enumerate(epis_req):
                 eid = str(e.get("id") or idx).strip()
                 nome_epi_str = str(e.get("descricao") or e.get("nome_epi") or e.get("nome") or "—").strip().upper()
-                dur_dias = _durabilidade_dias_epi(e)
+                dur_dias = _durabilidade_dias_item(e)
                 dur_str = f"{dur_dias} {'DIA' if dur_dias == 1 else 'DIAS'}"
 
                 trocas_deste_epi = []
@@ -1234,16 +1339,80 @@ def render_relatorio_colaborador() -> None:
 
                     if st.session_state.get(chave_modal_epi, False):
                         if hasattr(st, "dialog"):
-                            _modal_troca_epi_global(
-                                supabase, inventario, colab_sel_id, nome_colab, e, qtd_req, dur_dias, _fechar_epi
+                            _modal_troca_item_global(
+                                supabase, inventario, "EPI", colab_sel_id, nome_colab, e, qtd_req, dur_dias, _fechar_epi
                             )
                         else:
                             with st.container(border=True):
-                                _conteudo_dialog_troca_epi(
-                                    supabase, inventario, colab_sel_id, nome_colab, e, qtd_req, dur_dias, _fechar_epi
+                                _conteudo_dialog_troca_item(
+                                    supabase, inventario, "EPI", colab_sel_id, nome_colab, e, qtd_req, dur_dias, _fechar_epi
                                 )
         else:
             st.info("NENHUM EPI VINCULADO À FUNÇÃO DESTE COLABORADOR.")
+
+        # ---------------- UNIFORMES ----------------
+        st.subheader("👕 Uniformes")
+        unis_req = _resolver_itens_catalogo(
+            refs_uni, uniformes, ("descricao", "nome", "codigo_sku")
+        )
+        if unis_req:
+            for idx, u in enumerate(unis_req):
+                uid = str(u.get("id") or idx).strip()
+                nome_u_str = str(u.get("descricao") or u.get("nome") or "—").strip().upper()
+                tam_u_str = str(u.get("tamanho") or "").strip().upper()
+                rotulo_u = f"{nome_u_str} ({tam_u_str})" if tam_u_str else nome_u_str
+                dur_dias_u = _durabilidade_dias_item(u)
+                dur_str_u = f"{dur_dias_u} {'DIA' if dur_dias_u == 1 else 'DIAS'}"
+
+                trocas_deste_u = []
+                for t in trocas_do_colab:
+                    if _lote_pertence_ao_item(t, "UNIFORME", str(u.get("id") or "").strip()):
+                        dt_e = _parse_data(t.get("data_entrega") or t.get("data_troca") or t.get("created_at"))
+                        if dt_e:
+                            trocas_deste_u.append((dt_e, t))
+                trocas_deste_u.sort(key=lambda par: par[0], reverse=True)
+
+                if trocas_deste_u:
+                    dt_entrega_ref_u, _ = trocas_deste_u[0]
+                    dt_venc_u = dt_entrega_ref_u + timedelta(days=dur_dias_u)
+                    bol_u, rot_u = _indicador_vencimento(dt_venc_u)
+                    texto_entrega_u = _formatar_data_br(dt_entrega_ref_u)
+                    texto_venc_u = f"{bol_u} {_formatar_data_br(dt_venc_u)}"
+                    texto_status_u = f"{bol_u} {rot_u}"
+                else:
+                    texto_entrega_u = "—"
+                    texto_venc_u = "🔴 —"
+                    texto_status_u = "🔴 PENDENTE"
+
+                qtd_req_u = u.get("_qtd_requisito")
+                chave_modal_u = f"abrir_troca_uni_{colab_sel_id}_{uid}_{idx}"
+
+                def _fechar_u(k=chave_modal_u):
+                    st.session_state[k] = False
+
+                with st.container(border=True):
+                    cols = st.columns([2.1, 1.1, 1.2, 1.9, 1.6, 1.3])
+                    cols[0].markdown(f"**Uniforme:**  \n{rotulo_u}")
+                    cols[1].markdown(f"**Durabilidade:**  \n{dur_str_u}")
+                    cols[2].markdown(f"**Entrega:**  \n{texto_entrega_u}")
+                    cols[3].markdown(f"**Vencimento:**  \n{texto_venc_u}")
+                    cols[4].markdown(f"**Status:**  \n{texto_status_u}")
+
+                    if cols[5].button("🔄 Trocar", key=f"btn_{chave_modal_u}", use_container_width=True):
+                        st.session_state[chave_modal_u] = True
+
+                    if st.session_state.get(chave_modal_u, False):
+                        if hasattr(st, "dialog"):
+                            _modal_troca_item_global(
+                                supabase, inventario, "UNIFORME", colab_sel_id, nome_colab, u, qtd_req_u, dur_dias_u, _fechar_u
+                            )
+                        else:
+                            with st.container(border=True):
+                                _conteudo_dialog_troca_item(
+                                    supabase, inventario, "UNIFORME", colab_sel_id, nome_colab, u, qtd_req_u, dur_dias_u, _fechar_u
+                                )
+        else:
+            st.info("NENHUM UNIFORME VINCULADO À FUNÇÃO DESTE COLABORADOR.")
 
         # ---------------- EXAMES ----------------
         st.subheader("📋 Exames")
@@ -1484,7 +1653,7 @@ def render_relatorio_colaborador() -> None:
                 key="btn_baixar_pdf_colab",
             )
         else:
-            st.info("NENHUM HISTÓRICO DE TROCA DE EPI, EXAME OU TREINAMENTO REGISTRADO PARA ESTE COLABORADOR.")
+            st.info("NENHUM HISTÓRICO DE TROCA DE EPI / UNIFORME, EXAME OU TREINAMENTO REGISTRADO PARA ESTE COLABORADOR.")
 
     with tab3:
         st.subheader("📊 Relatório por Período")
@@ -1492,7 +1661,7 @@ def render_relatorio_colaborador() -> None:
         with f1:
             cat_sel = st.selectbox(
                 "Categoria",
-                options=["TODAS", "EPIS", "EXAMES", "TREINAMENTOS"],
+                options=["TODAS", "EPIS", "UNIFORMES", "EXAMES", "TREINAMENTOS"],
                 key="filtro_cat_periodo",
             )
         with f2:
@@ -1528,6 +1697,7 @@ def render_relatorio_colaborador() -> None:
                         exames_colab,
                         treinamentos,
                         mapa_epis,
+                        mapa_uniformes,
                         mapa_tipos_ex,
                         funcao_id=info_c.get("funcao_id"),
                         nome_funcao=info_c.get("nome_funcao", "—"),
