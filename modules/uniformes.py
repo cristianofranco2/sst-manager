@@ -113,25 +113,25 @@ def _filtrar_colunas_exibicao(registros: list[dict]) -> list[dict]:
     return filtrados
 
 
-def _registrar_estoque_inicial_uniforme(
-    supabase, uniforme_id, quantidade: int, estoque_minimo: int, localizacao: str
-) -> None:
-    if uniforme_id is None or quantidade <= 0:
+def _registrar_no_inventario(supabase, uniforme_id, nome_limpo: str, sku_limpo: str) -> None:
+    """Garante o vínculo inicial do uniforme no módulo de inventário (saldo 0 até entrada/compra)."""
+    if uniforme_id is None:
         return
     payload_inv = {
         "uniforme_id": uniforme_id,
-        "quantidade_disponivel": int(quantidade),
-        "quantidade": int(quantidade),
-        "saldo": int(quantidade),
-        "estoque_minimo": int(estoque_minimo),
-        "localizacao": _para_maiusculo(localizacao),
+        "item_id": uniforme_id,
+        "tipo_item": "UNIFORME",
+        "codigo_lote": f"CAD-{str(uniforme_id)[:8].upper()}",
+        "quantidade_disponivel": 0,
+        "quantidade": 0,
+        "observacoes": f"CADASTRO INICIAL UNIFORME: {nome_limpo}" + (f" (SKU {sku_limpo})" if sku_limpo else ""),
     }
     try:
         _executar_insert_fallback(
             supabase,
-            "inventario_uniforme",
+            "inventario_epi",
             payload_inv,
-            obrigatorias={"uniforme_id"},
+            obrigatorias={"quantidade_disponivel"},
         )
     except Exception:
         pass
@@ -188,11 +188,12 @@ def render_uniformes() -> None:
 
     with tab_novo:
         st.subheader("Novo Uniforme")
+        st.caption("Para lançar compras/entradas ou ajustar saldo deste uniforme, utilize o módulo **📦 Cadastro de Inventário**.")
         with st.form("form_cadastro_uniforme", clear_on_submit=True):
             c1, c2, c3 = st.columns(3)
             with c1:
                 nome_uniforme = st.text_input(
-                    "Nome / Descrição do Uniforme *",
+                    "Descrição do Uniforme *",
                     placeholder="EX: CAMISA POLO OPERACIONAL, CALÇA BRIM",
                 )
             with c2:
@@ -239,7 +240,7 @@ def render_uniformes() -> None:
             c7, c8 = st.columns(2)
             with c7:
                 durabilidade_dias = st.number_input(
-                    "Período de Troca / Durabilidade (dias) *",
+                    "Durabilidade a partir da entrega (dias) *",
                     min_value=1,
                     value=180,
                     step=1,
@@ -248,29 +249,6 @@ def render_uniformes() -> None:
                 codigo_sku = st.text_input(
                     "Código SKU / Referência",
                     placeholder="EX: UNI-CAM-M-01",
-                )
-
-            st.markdown("---")
-            st.markdown("##### 📦 Estoque Inicial (Opcional)")
-            e1, e2, e3 = st.columns(3)
-            with e1:
-                qtd_inicial = st.number_input(
-                    "Quantidade Inicial",
-                    min_value=0,
-                    value=0,
-                    step=1,
-                )
-            with e2:
-                estoque_minimo = st.number_input(
-                    "Estoque Mínimo",
-                    min_value=0,
-                    value=5,
-                    step=1,
-                )
-            with e3:
-                localizacao = st.text_input(
-                    "Localização no Almoxarifado",
-                    placeholder="EX: PRATELEIRA U-01",
                 )
 
             ativo = st.checkbox("Uniforme ativo", value=True)
@@ -283,9 +261,10 @@ def render_uniformes() -> None:
                 cor_limpa = _para_maiusculo(cor)
                 modelo_limpo = _para_maiusculo(modelo)
                 setor_limpo = _para_maiusculo(setor_custom or setor_sel)
+                sku_limpo = _para_maiusculo(codigo_sku)
 
                 if not nome_limpo or not tipo_limpo or not tamanho_limpo:
-                    st.warning("Preencha os campos obrigatórios: Nome do Uniforme, Tipo e Tamanho.")
+                    st.warning("Preencha os campos obrigatórios: Descrição do Uniforme, Tipo e Tamanho.")
                 else:
                     try:
                         payload = {
@@ -297,7 +276,7 @@ def render_uniformes() -> None:
                             "modelo": modelo_limpo,
                             "setor": setor_limpo,
                             "durabilidade_dias": int(durabilidade_dias),
-                            "codigo_sku": _para_maiusculo(codigo_sku),
+                            "codigo_sku": sku_limpo,
                             "ativo": bool(ativo),
                         }
                         res = _executar_insert_fallback(
@@ -307,17 +286,12 @@ def render_uniformes() -> None:
                             obrigatorias={"nome"},
                         )
                         inserido = (res.data or [{}])[0] if getattr(res, "data", None) else {}
-                        if int(qtd_inicial) > 0 and inserido.get("id") is not None:
-                            _registrar_estoque_inicial_uniforme(
-                                supabase,
-                                inserido.get("id"),
-                                int(qtd_inicial),
-                                int(estoque_minimo),
-                                localizacao,
-                            )
+                        if inserido.get("id") is not None:
+                            _registrar_no_inventario(supabase, inserido.get("id"), nome_limpo, sku_limpo)
                         _limpar_cache_uniformes()
                         st.success(
-                            f"Uniforme '{nome_limpo}' ({tipo_limpo} • {tamanho_limpo} • {setor_limpo}) cadastrado em MAIÚSCULO!"
+                            f"Uniforme '{nome_limpo}' ({tipo_limpo} • {tamanho_limpo} • {setor_limpo}) cadastrado! "
+                            "Lance as entradas/compras em 📦 Cadastro de Inventário."
                         )
                         st.rerun()
                     except Exception as e:
