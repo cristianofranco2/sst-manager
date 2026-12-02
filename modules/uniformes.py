@@ -1,3 +1,4 @@
+from datetime import date, datetime
 import re
 import pandas as pd
 import streamlit as st
@@ -5,55 +6,26 @@ import streamlit as st
 from database import get_supabase
 from ui_components import render_cabecalho_modulo
 
-COLUNAS_OCULTAS_TABELA = {
-    "id",
-    "created_at",
-    "updated_at",
-    "deleted_at",
-    "nome",
-    "validade_meses",
-    "periodicidade_meses",
-}
-TIPOS_UNIFORME_PADRAO = [
-    "CAMISA",
-    "CALÇA",
-    "BERMUDA",
-    "JAQUETA / FRIO",
-    "CALÇADO",
-    "COLETE",
-    "AVENTAL",
-    "OUTRO",
-]
-TAMANHOS_UNIFORME_PADRAO = [
-    "PP",
-    "P",
-    "M",
-    "G",
-    "GG",
-    "XGG",
-    "36",
-    "38",
-    "40",
-    "42",
-    "44",
-    "46",
-    "48",
-    "ÚNICO",
-]
-SETORES_UNIFORME_PADRAO = [
-    "OPERAÇÃO",
-    "ADMINISTRATIVO",
-    "LOGÍSTICA",
-    "EXPEDIÇÃO",
-    "MANUTENÇÃO",
-    "QUALIDADE",
-    "GERAL",
-]
+CHAVE_MSG_UNIFORME = "msg_feedback_uniforme"
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def _buscar_tabela(nome_tabela: str) -> list[dict]:
+    supabase = get_supabase()
+    try:
+        res = supabase.table(nome_tabela).select("*").execute()
+        return res.data or []
+    except Exception:
+        return []
+
+
+def _limpar_cache_uniformes() -> None:
+    st.cache_data.clear()
 
 
 def _para_maiusculo(valor):
     if isinstance(valor, str):
-        return " ".join(valor.strip().upper().split())
+        return valor.strip().upper()
     if isinstance(valor, list):
         return [_para_maiusculo(item) for item in valor]
     if isinstance(valor, dict):
@@ -71,73 +43,40 @@ def _extrair_coluna_pgrst204(msg: str) -> str | None:
     return None
 
 
-@st.cache_data(ttl=15, show_spinner=False)
-def _buscar_tabela(nome_tabela: str) -> list[dict]:
-    supabase = get_supabase()
-    try:
-        res = supabase.table(nome_tabela).select("*").execute()
-        return res.data or []
-    except Exception:
-        return []
-
-
-def _limpar_cache_uniformes() -> None:
-    st.cache_data.clear()
-
-
-def _executar_insert_fallback(supabase, tabela: str, payload: dict, obrigatorias: set[str]):
+def _inserir_com_fallback(supabase, tabela: str, payload: dict, protegidas: set[str]):
     dados = _para_maiusculo(dict(payload))
-    for _ in range(25):
+    for _ in range(20):
         try:
             return supabase.table(tabela).insert(dados).execute()
         except Exception as e:
-            col = _extrair_coluna_pgrst204(str(e))
-            if col and col in dados and col not in obrigatorias:
-                dados.pop(col)
+            msg = str(e)
+            col_invalida = _extrair_coluna_pgrst204(msg)
+            if col_invalida and col_invalida in dados and col_invalida not in protegidas:
+                dados.pop(col_invalida)
                 continue
             raise
     return supabase.table(tabela).insert(dados).execute()
 
 
-def _filtrar_colunas_exibicao(registros: list[dict]) -> list[dict]:
-    filtrados: list[dict] = []
-    for reg in registros:
-        if not isinstance(reg, dict):
-            continue
-        item = {
-            k: v
-            for k, v in reg.items()
-            if str(k).strip().lower() not in COLUNAS_OCULTAS_TABELA
-        }
-        filtrados.append(item)
-    return filtrados
-
-
-def _registrar_no_inventario(supabase, uniforme_id, nome_limpo: str, sku_limpo: str) -> None:
-    """Garante o vínculo inicial do uniforme no módulo de inventário (saldo 0 até entrada/compra)."""
-    if uniforme_id is None:
+def _exibir_mensagem_pendente() -> None:
+    msg_info = st.session_state.pop(CHAVE_MSG_UNIFORME, None)
+    if not msg_info:
         return
-    payload_inv = {
-        "uniforme_id": uniforme_id,
-        "tipo_item": "UNIFORME",
-        "codigo_lote": f"CAD-{str(uniforme_id)[:8].upper()}",
-        "quantidade_disponivel": 0,
-        "quantidade": 0,
-        "observacoes": f"CADASTRO INICIAL UNIFORME: {nome_limpo}" + (f" (SKU {sku_limpo})" if sku_limpo else ""),
-    }
-    try:
-        _executar_insert_fallback(
-            supabase,
-            "inventario_epi",
-            payload_inv,
-            obrigatorias={"quantidade_disponivel"},
-        )
-    except Exception:
-        pass
+    tipo = msg_info.get("tipo", "success")
+    texto = msg_info.get("texto", "")
+    if not texto:
+        return
+    if tipo == "warning":
+        st.warning(texto)
+    elif tipo == "error":
+        st.error(texto)
+    else:
+        st.success(texto)
 
 
 def render_uniformes() -> None:
     render_cabecalho_modulo("👕 Cadastro de Uniformes")
+    _exibir_mensagem_pendente()
 
     try:
         supabase = get_supabase()
@@ -145,156 +84,144 @@ def render_uniformes() -> None:
         st.error(f"Erro ao conectar com o Supabase: {e}")
         return
 
-    tab_lista, tab_novo = st.tabs([
-        "📋 Uniformes Cadastrados",
+    tab1, tab2 = st.tabs([
+        "Uniformes Cadastrados",
         "➕ Cadastrar Novo Uniforme",
     ])
 
-    with tab_lista:
-        c_top1, c_top2 = st.columns([4, 1.5])
-        with c_top1:
+    with tab1:
+        col_t, col_b = st.columns([4, 1])
+        with col_t:
             st.subheader("Uniformes Cadastrados")
-        with c_top2:
-            if st.button("🔄 Atualizar lista", key="btn_att_uniformes", use_container_width=True):
+        with col_b:
+            if st.button("🔄 Atualizar", key="btn_atualizar_uniformes", use_container_width=True):
                 _limpar_cache_uniformes()
                 st.rerun()
 
-        dados = _buscar_tabela("uniformes")
-        if dados:
-            dados_limpos = _filtrar_colunas_exibicao(dados)
-            df = pd.DataFrame(dados_limpos)
-            for col in df.columns:
-                if col not in ("durabilidade_dias", "ativo"):
-                    df[col] = df[col].map(lambda v: _para_maiusculo(v) if isinstance(v, str) else v)
-            if "ativo" in df.columns:
-                df["ativo"] = df["ativo"].map(lambda v: "ATIVO" if bool(v) else "INATIVO")
-
-            mapa_colunas = {
-                "descricao": "Descrição",
-                "tipo": "Tipo",
-                "tamanho": "Tamanho",
-                "cor": "Cor",
-                "modelo": "Modelo",
-                "setor": "Setor",
-                "durabilidade_dias": "Durabilidade (Dias)",
-                "codigo_sku": "SKU",
-                "ativo": "Status",
-            }
-            df_exibir = df.rename(columns={k: v for k, v in mapa_colunas.items() if k in df.columns})
-            st.dataframe(df_exibir, use_container_width=True, hide_index=True)
+        uniformes = _buscar_tabela("uniformes")
+        if uniformes:
+            linhas = []
+            for u in uniformes:
+                dur_val = (
+                    u.get("durabilidade_dias")
+                    if u.get("durabilidade_dias") is not None
+                    else u.get("durabilidade")
+                )
+                linhas.append({
+                    "Código SKU": str(u.get("codigo_sku") or u.get("sku") or "—").strip().upper(),
+                    "Descrição": str(u.get("descricao") or u.get("nome") or "—").strip().upper(),
+                    "Tamanho": str(u.get("tamanho") or "—").strip().upper(),
+                    "Tipo / Finalidade": "UNIFORME",
+                    "Durabilidade (dias)": int(dur_val) if dur_val is not None else 180,
+                    "Categoria": str(u.get("categoria") or "UNIFORME").strip().upper(),
+                    "Estoque Mínimo": int(u.get("estoque_minimo") or 0),
+                })
+            st.dataframe(pd.DataFrame(linhas), use_container_width=True, hide_index=True)
         else:
-            st.info("NENHUM UNIFORME CADASTRADO ATÉ O MOMENTO.")
+            st.info("Nenhum uniforme cadastrado.")
 
-    with tab_novo:
-        st.subheader("Novo Uniforme")
-        st.caption("Para lançar compras/entradas ou ajustar saldo deste uniforme, utilize o módulo **📦 Cadastro de Inventário**.")
-        with st.form("form_cadastro_uniforme", clear_on_submit=True):
+    with tab2:
+        st.subheader("Cadastrar Novo Uniforme")
+        st.caption("Todo item cadastrado aqui já é gravado como **UNIFORME**.")
+
+        with st.form("form_novo_uniforme", clear_on_submit=True):
             c1, c2, c3 = st.columns(3)
             with c1:
-                nome_uniforme = st.text_input(
-                    "Descrição do Uniforme *",
-                    placeholder="EX: CAMISA POLO OPERACIONAL, CALÇA BRIM",
-                )
+                codigo_sku = st.text_input("Código SKU *", placeholder="EX: UNI-CAM-001")
             with c2:
-                tipo_sel = st.selectbox(
-                    "Tipo *",
-                    options=TIPOS_UNIFORME_PADRAO,
-                )
-                tipo_custom = st.text_input(
-                    "Ou informe outro Tipo",
-                    placeholder="EX: JALECO, MACACÃO",
-                )
+                descricao = st.text_input("Descrição do Uniforme *", placeholder="EX: CAMISETA OPERACIONAL")
             with c3:
-                tamanho_sel = st.selectbox(
-                    "Tamanho *",
-                    options=TAMANHOS_UNIFORME_PADRAO,
-                    index=2,
-                )
-                tamanho_custom = st.text_input(
-                    "Ou informe outro Tamanho",
-                    placeholder="EX: 50, G1",
-                )
+                tamanho = st.text_input("Tamanho", placeholder="EX: M, G, GG")
 
             c4, c5, c6 = st.columns(3)
             with c4:
-                cor = st.text_input(
-                    "Cor *",
-                    placeholder="EX: AZUL MARINHO, CINZA, PRETO",
-                )
-            with c5:
-                modelo = st.text_input(
-                    "Modelo *",
-                    placeholder="EX: MANGA CURTA, REFORÇADO, TRADICIONAL",
-                )
-            with c6:
-                setor_sel = st.selectbox(
-                    "Setor *",
-                    options=SETORES_UNIFORME_PADRAO,
-                )
-                setor_custom = st.text_input(
-                    "Ou informe outro Setor",
-                    placeholder="EX: RECEBIMENTO, PORTARIA",
-                )
-
-            c7, c8 = st.columns(2)
-            with c7:
                 durabilidade_dias = st.number_input(
-                    "Durabilidade a partir da entrega (dias) *",
+                    "Durabilidade (dias) *",
                     min_value=1,
                     value=180,
                     step=1,
                 )
-            with c8:
-                codigo_sku = st.text_input(
-                    "Código SKU / Referência",
-                    placeholder="EX: UNI-CAM-M-01",
+            with c5:
+                estoque_minimo = st.number_input(
+                    "Estoque Mínimo",
+                    min_value=0,
+                    value=5,
+                    step=1,
+                )
+            with c6:
+                quantidade_inicial = st.number_input(
+                    "Quantidade Inicial (alimenta Inventário)",
+                    min_value=0,
+                    value=0,
+                    step=1,
                 )
 
-            ativo = st.checkbox("Uniforme ativo", value=True)
-            submitted = st.form_submit_button("💾 Salvar Uniforme")
+            categoria = st.text_input("Categoria", value="UNIFORME", placeholder="EX: UNIFORME")
 
-            if submitted:
-                nome_limpo = _para_maiusculo(nome_uniforme)
-                tipo_limpo = _para_maiusculo(tipo_custom or tipo_sel)
-                tamanho_limpo = _para_maiusculo(tamanho_custom or tamanho_sel)
-                cor_limpa = _para_maiusculo(cor)
-                modelo_limpo = _para_maiusculo(modelo)
-                setor_limpo = _para_maiusculo(setor_custom or setor_sel)
-                sku_limpo = _para_maiusculo(codigo_sku)
+            if st.form_submit_button("💾 Salvar Uniforme"):
+                sku_limpo = codigo_sku.strip().upper()
+                desc_limpa = descricao.strip().upper()
+                tam_limpo = tamanho.strip().upper()
+                cat_limpa = (categoria.strip().upper() or "UNIFORME")
 
-                if not nome_limpo or not tipo_limpo or not tamanho_limpo:
-                    st.warning("Preencha os campos obrigatórios: Descrição do Uniforme, Tipo e Tamanho.")
+                if not sku_limpo or not desc_limpa:
+                    st.warning("Preencha todos os campos obrigatórios: Código SKU e Descrição do Uniforme.")
                 else:
                     try:
-                        payload = {
-                            "nome": nome_limpo,
-                            "descricao": nome_limpo,
-                            "tipo": tipo_limpo,
-                            "tamanho": tamanho_limpo,
-                            "cor": cor_limpa,
-                            "modelo": modelo_limpo,
-                            "setor": setor_limpo,
-                            "durabilidade_dias": int(durabilidade_dias),
+                        payload_uni = {
                             "codigo_sku": sku_limpo,
-                            "ativo": bool(ativo),
+                            "sku": sku_limpo,
+                            "descricao": desc_limpa,
+                            "nome": desc_limpa,
+                            "tamanho": tam_limpo,
+                            "durabilidade_dias": int(durabilidade_dias),
+                            "durabilidade": int(durabilidade_dias),
+                            "tipo_item": "UNIFORME",
+                            "tipo_aplicacao": "UNIFORME",
+                            "classificacao_epi": "UNIFORME",
+                            "modelo_recibo": "UNIFORME",
+                            "aplicacao_finalidade": "UNIFORME",
+                            "finalidade": "UNIFORME",
+                            "aplicacao": "UNIFORME",
+                            "categoria": cat_limpa,
+                            "estoque_minimo": int(estoque_minimo),
                         }
-                        res = _executar_insert_fallback(
+                        res_uni = _inserir_com_fallback(
                             supabase,
                             "uniformes",
-                            payload,
-                            obrigatorias={"nome"},
+                            payload_uni,
+                            protegidas={"codigo_sku", "descricao"},
                         )
-                        inserido = (res.data or [{}])[0] if getattr(res, "data", None) else {}
-                        if inserido.get("id") is not None:
-                            _registrar_no_inventario(supabase, inserido.get("id"), nome_limpo, sku_limpo)
+
+                        uni_id = None
+                        if res_uni and getattr(res_uni, "data", None):
+                            uni_id = res_uni.data[0].get("id")
+
+                        if int(quantidade_inicial) > 0 and uni_id is not None:
+                            payload_inv = {
+                                "uniforme_id": uni_id,
+                                "tipo_item": "UNIFORME",
+                                "categoria": "UNIFORME",
+                                "codigo_lote": f"INICIAL-{sku_limpo}",
+                                "quantidade_disponivel": int(quantidade_inicial),
+                                "data_entrada": str(date.today()),
+                                "observacoes": "SALDO INICIAL NO CADASTRO DO UNIFORME - UNIFORME",
+                            }
+                            _inserir_com_fallback(
+                                supabase,
+                                "inventario_epi",
+                                payload_inv,
+                                protegidas={"uniforme_id", "quantidade_disponivel"},
+                            )
+
+                        st.session_state[CHAVE_MSG_UNIFORME] = {
+                            "tipo": "success",
+                            "texto": f"UNIFORME '{desc_limpa}' ({sku_limpo}) SALVO COMO UNIFORME!",
+                        }
                         _limpar_cache_uniformes()
-                        st.success(
-                            f"Uniforme '{nome_limpo}' ({tipo_limpo} • {tamanho_limpo} • {setor_limpo}) cadastrado! "
-                            "Lance as entradas/compras em 📦 Cadastro de Inventário."
-                        )
                         st.rerun()
-                    except Exception as e:
-                        st.error(f"Erro ao salvar uniforme no Supabase: {e}")
+                    except Exception as err:
+                        st.error(f"Erro ao salvar Uniforme no Supabase: {err}")
 
 
-render_cadastro_uniformes = render_uniformes
+render_uniformes = render_uniformes
