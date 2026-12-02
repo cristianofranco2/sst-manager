@@ -6,7 +6,7 @@ import streamlit as st
 from database import get_supabase
 from ui_components import render_cabecalho_modulo
 
-CHAVE_MSG_TREINAMENTOS = "msg_feedback_treinamentos"
+CHAVE_MSG_TREINAMENTO = "msg_feedback_treinamento"
 
 
 @st.cache_data(ttl=15, show_spinner=False)
@@ -21,6 +21,16 @@ def _buscar_tabela(nome_tabela: str) -> list[dict]:
 
 def _limpar_cache_treinamentos() -> None:
     st.cache_data.clear()
+
+
+def _para_maiusculo(valor):
+    if isinstance(valor, str):
+        return valor.strip().upper()
+    if isinstance(valor, list):
+        return [_para_maiusculo(item) for item in valor]
+    if isinstance(valor, dict):
+        return {k: _para_maiusculo(v) for k, v in valor.items()}
+    return valor
 
 
 def _parse_data(valor) -> date | None:
@@ -69,23 +79,39 @@ def _extrair_coluna_pgrst204(msg: str) -> str | None:
     return None
 
 
-def _inserir_treinamento_com_fallback(supabase, payload: dict):
-    dados = dict(payload)
-    for _ in range(15):
+def _inserir_com_fallback(supabase, tabela: str, payload: dict, protegidas: set[str]):
+    dados = _para_maiusculo(dict(payload))
+    for _ in range(25):
         try:
-            return supabase.table("treinamentos").insert(dados).execute()
+            return supabase.table(tabela).insert(dados).execute()
         except Exception as e:
             msg = str(e)
             col_invalida = _extrair_coluna_pgrst204(msg)
-            if col_invalida and col_invalida in dados and col_invalida not in ("tipo_treinamento", "data_vencimento"):
+            if col_invalida and col_invalida in dados and col_invalida not in protegidas:
                 dados.pop(col_invalida)
                 continue
             raise
-    return supabase.table("treinamentos").insert(dados).execute()
+    return supabase.table(tabela).insert(dados).execute()
+
+
+def _obter_nome_treinamento(reg: dict) -> str:
+    for campo in ("nome_treinamento", "nome", "titulo", "curso", "descricao"):
+        val = str(reg.get(campo) or "").strip().upper()
+        if val:
+            return val
+    return "—"
+
+
+def _obter_capacitacao(reg: dict) -> str:
+    for campo in ("tipo_treinamento", "capacitacao", "tipo_capacitacao"):
+        val = str(reg.get(campo) or "").strip().upper()
+        if val:
+            return val
+    return "—"
 
 
 def _exibir_mensagem_pendente() -> None:
-    msg_info = st.session_state.pop(CHAVE_MSG_TREINAMENTOS, None)
+    msg_info = st.session_state.pop(CHAVE_MSG_TREINAMENTO, None)
     if not msg_info:
         return
     tipo = msg_info.get("tipo", "success")
@@ -100,7 +126,7 @@ def _exibir_mensagem_pendente() -> None:
         st.success(texto)
 
 
-def render_treinamentos() -> None:
+def render_treinamentos(*args, **kwargs) -> None:
     render_cabecalho_modulo("🎓 Cadastro de Treinamentos")
     _exibir_mensagem_pendente()
 
@@ -112,7 +138,7 @@ def render_treinamentos() -> None:
 
     tab1, tab2 = st.tabs([
         "Treinamentos Cadastrados",
-        "➕ Cadastrar Novo Treinamento",
+        "+ Cadastrar Novo Treinamento",
     ])
 
     with tab1:
@@ -120,26 +146,31 @@ def render_treinamentos() -> None:
         with col_t:
             st.subheader("Treinamentos Cadastrados")
         with col_b:
-            if st.button("🔄 Atualizar", key="btn_atualizar_trein", use_container_width=True):
+            if st.button("🔄 Atualizar", key="btn_atualizar_treinamentos", use_container_width=True):
                 _limpar_cache_treinamentos()
                 st.rerun()
 
-        registros = _buscar_tabela("treinamentos")
-        if registros:
+        treinamentos = _buscar_tabela("treinamentos")
+        if treinamentos:
             linhas = []
-            for r in registros:
+            for tr in treinamentos:
+                modalidade_val = str(tr.get("modalidade") or "—").strip().upper() or "—"
+                capacitacao_val = _obter_capacitacao(tr)
+                carga_raw = tr.get("carga_horaria")
+                carga_val = str(carga_raw).strip().upper() if carga_raw not in (None, "") else "—"
+                validade_raw = tr.get("validade_meses") if tr.get("validade_meses") is not None else tr.get("periodicidade_meses")
+                validade_val = int(float(validade_raw)) if validade_raw not in (None, "") else "—"
+                venc_val = _formatar_data_br(tr.get("data_vencimento") or tr.get("validade"))
+                status_val = str(tr.get("status") or "ATIVO").strip().upper() or "ATIVO"
+
                 linhas.append({
-                    "Treinamento": str(
-                        r.get("nome_treinamento") or r.get("tipo_treinamento") or r.get("titulo") or r.get("nome") or "—"
-                    ).strip().upper(),
-                    "Modalidade": str(r.get("modalidade") or "—").strip().upper(),
-                    "Capacitação": str(
-                        r.get("tipo_capacitacao") or r.get("capacitacao") or "—"
-                    ).strip().upper(),
-                    "Carga Horária (h)": r.get("carga_horaria") if r.get("carga_horaria") is not None else "—",
-                    "Validade (meses)": r.get("validade_meses") if r.get("validade_meses") is not None else "—",
-                    "Vencimento": _formatar_data_br(r.get("data_vencimento")),
-                    "Status": str(r.get("status") or "ATIVO").strip().upper(),
+                    "Treinamento": _obter_nome_treinamento(tr),
+                    "Modalidade": modalidade_val,
+                    "Capacitação": capacitacao_val,
+                    "Carga Horária (h)": carga_val,
+                    "Validade (meses)": validade_val,
+                    "Vencimento": venc_val,
+                    "Status": status_val,
                 })
             st.dataframe(pd.DataFrame(linhas), use_container_width=True, hide_index=True)
         else:
@@ -157,7 +188,7 @@ def render_treinamentos() -> None:
             with c2:
                 modalidade = st.selectbox(
                     "Modalidade",
-                    options=["PRESENCIAL", "EAD / ONLINE", "HÍBRIDO", "PRÁTICO / OPERACIONAL"],
+                    options=["PRESENCIAL", "EAD / ONLINE", "HÍBRIDO"],
                     index=0,
                 )
             with c3:
@@ -189,38 +220,48 @@ def render_treinamentos() -> None:
                 )
 
             if st.form_submit_button("💾 Salvar Treinamento"):
-                nome_limpo = nome_treinamento.strip().upper()
-                cap_limpa = tipo_capacitacao.strip().upper()
+                nome_limpo = str(nome_treinamento or "").strip().upper()
+                cap_limpa = str(tipo_capacitacao or "").strip().upper()
+                mod_limpa = str(modalidade or "PRESENCIAL").strip().upper()
+                st_limpo = str(status_trein or "ATIVO").strip().upper()
+                meses_int = int(validade_meses)
+                horas_int = int(carga_horaria)
+
                 if not nome_limpo:
-                    st.warning("Informe o Nome / Tipo do Treinamento.")
+                    st.warning("Preencha o campo obrigatório: Nome / Tipo do Treinamento.")
                 else:
                     try:
-                        hoje = date.today()
-                        data_venc_calculada = _somar_meses(hoje, int(validade_meses))
-                        tipo_trein_valor = cap_limpa if cap_limpa else nome_limpo
-                        payload = {
-                            "tipo_treinamento": tipo_trein_valor,
+                        venc_previsto = _somar_meses(date.today(), meses_int)
+                        payload_trein = {
                             "nome_treinamento": nome_limpo,
-                            "titulo": nome_limpo,
                             "nome": nome_limpo,
-                            "modalidade": modalidade.strip().upper(),
-                            "validade_meses": int(validade_meses),
-                            "tipo_capacitacao": cap_limpa,
+                            "titulo": nome_limpo,
+                            "modalidade": mod_limpa,
+                            "tipo_treinamento": cap_limpa,
                             "capacitacao": cap_limpa,
-                            "carga_horaria": int(carga_horaria),
-                            "status": status_trein.strip().upper(),
-                            "data_vencimento": str(data_venc_calculada),
-                            "validade": str(data_venc_calculada),
+                            "tipo_capacitacao": cap_limpa,
+                            "carga_horaria": horas_int,
+                            "validade_meses": meses_int,
+                            "periodicidade_meses": meses_int,
+                            "data_vencimento": str(venc_previsto),
+                            "validade": str(venc_previsto),
+                            "status": st_limpo,
                         }
-                        _inserir_treinamento_com_fallback(supabase, payload)
-                        st.session_state[CHAVE_MSG_TREINAMENTOS] = {
+                        _inserir_com_fallback(
+                            supabase,
+                            "treinamentos",
+                            payload_trein,
+                            protegidas={"nome_treinamento", "nome", "titulo"},
+                        )
+
+                        st.session_state[CHAVE_MSG_TREINAMENTO] = {
                             "tipo": "success",
                             "texto": f"Treinamento '{nome_limpo}' salvo com sucesso em MAIÚSCULO!",
                         }
                         _limpar_cache_treinamentos()
                         st.rerun()
                     except Exception as err:
-                        st.error(f"Erro ao salvar treinamento no Supabase: {err}")
+                        st.error(f"Erro ao salvar treinamento: {err}")
 
 
 render_treinamentos = render_treinamentos
