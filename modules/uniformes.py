@@ -114,7 +114,7 @@ def render_uniformes() -> None:
                     "Tamanho": str(u.get("tamanho") or "—").strip().upper(),
                     "Tipo / Finalidade": tipo_val or "UNIFORME",
                     "Durabilidade (dias)": int(dur_val) if dur_val is not None else 180,
-                    "Categoria": str(u.get("categoria") or "UNIFORME").strip().upper(),
+                    "Categoria": "UNIFORME",
                     "Estoque Mínimo": int(u.get("estoque_minimo") or 0),
                 })
             st.dataframe(pd.DataFrame(linhas), use_container_width=True, hide_index=True)
@@ -157,13 +157,18 @@ def render_uniformes() -> None:
                     step=1,
                 )
 
-            categoria = st.text_input("Categoria", value="UNIFORME", placeholder="EX: UNIFORME")
+            categoria = st.text_input(
+                "Categoria",
+                value="UNIFORME",
+                disabled=True,
+                help="Campo fixo como UNIFORME para garantir a identificação correta na emissão de recibos.",
+            )
 
             if st.form_submit_button("💾 Salvar Uniforme"):
                 sku_limpo = codigo_sku.strip().upper()
                 desc_limpa = descricao.strip().upper()
                 tam_limpo = tamanho.strip().upper()
-                cat_limpa = (categoria.strip().upper() or "UNIFORME")
+                cat_limpa = "UNIFORME"
 
                 if not sku_limpo or not desc_limpa:
                     st.warning("Preencha todos os campos obrigatórios: Código SKU e Descrição do Uniforme.")
