@@ -81,7 +81,7 @@ def _extrair_coluna_pgrst204(msg: str) -> str | None:
 
 def _inserir_com_fallback(supabase, tabela: str, payload: dict, protegidas: set[str]):
     dados = _para_maiusculo(dict(payload))
-    for _ in range(25):
+    for _ in range(30):
         try:
             return supabase.table(tabela).insert(dados).execute()
         except Exception as e:
@@ -95,7 +95,7 @@ def _inserir_com_fallback(supabase, tabela: str, payload: dict, protegidas: set[
 
 
 def _obter_nome_treinamento(reg: dict) -> str:
-    for campo in ("nome_treinamento", "nome", "titulo", "curso", "descricao"):
+    for campo in ("nome_treinamento", "tipo_treinamento", "titulo", "nome", "curso", "descricao"):
         val = str(reg.get(campo) or "").strip().upper()
         if val:
             return val
@@ -103,7 +103,7 @@ def _obter_nome_treinamento(reg: dict) -> str:
 
 
 def _obter_capacitacao(reg: dict) -> str:
-    for campo in ("tipo_treinamento", "capacitacao", "tipo_capacitacao"):
+    for campo in ("capacitacao", "tipo_capacitacao"):
         val = str(reg.get(campo) or "").strip().upper()
         if val:
             return val
@@ -233,11 +233,11 @@ def render_treinamentos(*args, **kwargs) -> None:
                     try:
                         venc_previsto = _somar_meses(date.today(), meses_int)
                         payload_trein = {
+                            "tipo_treinamento": nome_limpo,
                             "nome_treinamento": nome_limpo,
-                            "nome": nome_limpo,
                             "titulo": nome_limpo,
+                            "nome": nome_limpo,
                             "modalidade": mod_limpa,
-                            "tipo_treinamento": cap_limpa,
                             "capacitacao": cap_limpa,
                             "tipo_capacitacao": cap_limpa,
                             "carga_horaria": horas_int,
@@ -251,7 +251,7 @@ def render_treinamentos(*args, **kwargs) -> None:
                             supabase,
                             "treinamentos",
                             payload_trein,
-                            protegidas={"nome_treinamento", "nome", "titulo"},
+                            protegidas={"tipo_treinamento"},
                         )
 
                         st.session_state[CHAVE_MSG_TREINAMENTO] = {
