@@ -1447,33 +1447,12 @@ def _conteudo_dialog_troca_item(
             else:
                 payload_troca["epi_id"] = item_dict.get("id")
 
-            res_ins = _executar_insert_fallback(
+            _executar_insert_fallback(
                 supabase,
                 "historico_trocas_epi",
                 payload_troca,
                 obrigatorias={"colaborador_id", "quantidade"},
             )
-            inserido = (res_ins.data or [{}])[0] if getattr(res_ins, "data", None) else {}
-            novo_id_troca = inserido.get("id")
-
-            pdf_recibo = _gerar_pdf_recibo_entrega_bytes(
-                categoria=rotulo_cat,
-                modelo_epi=modelo_escolhido,
-                resumo_colab=resumo_colab,
-                item_nome=nome_exibicao,
-                quantidade=int(qtd_troca),
-                data_entrega=data_troca,
-                ca_epi=ca_str,
-                sku_item=sku_str,
-                motivo_obs=motivo_troca.strip().upper(),
-            )
-            st.session_state["ultimo_recibo_gerado"] = {
-                "troca_id": novo_id_troca,
-                "troca_raw": inserido or payload_troca,
-                "pdf_bytes": pdf_recibo,
-                "nome_arquivo": f"recibo_{rotulo_cat.lower()}_{re.sub(r'[^a-zA-Z0-9]', '_', nome_exibicao)}_{data_troca.strftime('%Y%m%d')}.pdf",
-                "titulo": f"Recibo de Entrega — {nome_exibicao} ({int(qtd_troca)} UN.)",
-            }
 
             fechar_cb()
             st.session_state["msg_relatorio_colab"] = {
@@ -1700,26 +1679,6 @@ def render_relatorio_colaborador() -> None:
             f"**Status:**  \n🟢 {status}" if _normalizar(status) == "ativo" else f"**Status:**  \n{status}"
         )
 
-    ultimo_rec = st.session_state.get("ultimo_recibo_gerado")
-    if isinstance(ultimo_rec, dict) and ultimo_rec.get("pdf_bytes"):
-        with st.container(border=True):
-            r1, r2, r3 = st.columns([3, 1.5, 1.2])
-            r1.markdown(f"🧾 **{ultimo_rec.get('titulo', 'Recibo de Entrega')}**")
-            if r2.download_button(
-                label="🖨️ Imprimir / Baixar Recibo",
-                data=ultimo_rec["pdf_bytes"],
-                file_name=ultimo_rec.get("nome_arquivo", "recibo_entrega.pdf"),
-                mime="application/pdf",
-                key="btn_imprimir_recibo_recente",
-                use_container_width=True,
-            ):
-                _marcar_status_impressao(supabase, ultimo_rec.get("troca_raw") or {"id": ultimo_rec.get("troca_id")}, "IMPRESSO")
-                _limpar_cache()
-                st.rerun()
-            if r3.button("✖ Fechar", key="btn_fechar_recibo_recente", use_container_width=True):
-                st.session_state.pop("ultimo_recibo_gerado", None)
-                st.rerun()
-
     req_funcao = _obter_requisito_funcao(funcao_requisitos, funcao_id, nome_funcao)
     refs_epi = _coletar_refs_por_palavra_chave(req_funcao, ("epi",))
     refs_uni = _coletar_refs_por_palavra_chave(req_funcao, ("unif",))
@@ -1750,6 +1709,12 @@ def render_relatorio_colaborador() -> None:
     entregas_recibo = [h for h in historico_itens if h.get("_permite_recibo")]
     conjuntos_recibos = _agrupar_conjuntos_recibos(entregas_recibo)
 
+    grupos_pend_parciais = [
+        g for g in conjuntos_recibos
+        if _resumo_status_conjunto(g["itens"])[2] in ("PENDENTE", "PARCIAL")
+    ]
+    qtd_pend_parciais = len(grupos_pend_parciais)
+
     tab1, tab2, tab3, tab4 = st.tabs([
         "👤 Visão por Colaborador",
         "🧾 Recibos",
@@ -1758,6 +1723,20 @@ def render_relatorio_colaborador() -> None:
     ])
 
     with tab1:
+        if qtd_pend_parciais > 0:
+            with st.container(border=True):
+                av_col1, av_col2 = st.columns([3.8, 1.4])
+                av_col1.warning(
+                    f"Existem **{qtd_pend_parciais}** conjunto(s) de recibos **pendentes ou parciais** de impressão para este colaborador."
+                )
+                if av_col2.button(
+                    "🧾 Ir para Recibos",
+                    key=f"btn_ir_recibos_{colab_sel_id}",
+                    use_container_width=True,
+                ):
+                    st.session_state[f"filtro_status_rec_{colab_sel_id}"] = "TODOS"
+                    st.info("Abra a aba **🧾 Recibos** acima para emitir os recibos pendentes ou parciais.")
+
         st.subheader("🥽 EPIs")
         epis_req = _resolver_itens_catalogo(
             refs_epi, epis, ("descricao", "nome_epi", "codigo_sku", "numero_ca")
@@ -2233,13 +2212,6 @@ def render_relatorio_colaborador() -> None:
                             _marcar_status_impressao(supabase, tr_t, "IMPRESSO")
                             t_id_t = str(tr_t.get("id") or f"{idx_g}_{idx_t}").strip()
                             st.session_state[f"chk_rec_{colab_sel_id}_{grupo['chave']}_{t_id_t}_{idx_t}"] = False
-                        st.session_state["ultimo_recibo_gerado"] = {
-                            "troca_id": None,
-                            "troca_raw": None,
-                            "pdf_bytes": pdf_b,
-                            "nome_arquivo": arq_n,
-                            "titulo": f"Recibo Gerado — {rotulo_tipo} ({len(itens_do_tipo)} item(ns))",
-                        }
                         _limpar_cache()
 
                     total_cols = max(1, len(acoes_pdf) + 1)
