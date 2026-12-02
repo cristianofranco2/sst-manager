@@ -7,6 +7,10 @@ from database import get_supabase
 from ui_components import render_cabecalho_modulo
 
 CHAVE_MSG_UNIFORME = "msg_feedback_uniforme"
+OPCOES_TAMANHO_PADRAO = (
+    "PP", "P", "M", "G", "GG", "XG", "EXG", "ÚNICO",
+    "34", "36", "38", "40", "42", "44", "46", "48", "50", "52", "54",
+)
 
 
 @st.cache_data(ttl=15, show_spinner=False)
@@ -74,6 +78,17 @@ def _exibir_mensagem_pendente() -> None:
         st.success(texto)
 
 
+def _obter_opcoes_tamanho(uniformes: list[dict]) -> list[str]:
+    opcoes = list(OPCOES_TAMANHO_PADRAO)
+    vistos = {o.strip().upper() for o in opcoes}
+    for u in uniformes:
+        tam = str(u.get("tamanho") or "").strip().upper()
+        if tam and tam not in vistos:
+            vistos.add(tam)
+            opcoes.append(tam)
+    return opcoes
+
+
 def render_uniformes(*args, **kwargs) -> None:
     render_cabecalho_modulo("👕 Cadastro de Uniformes")
     _exibir_mensagem_pendente()
@@ -83,6 +98,9 @@ def render_uniformes(*args, **kwargs) -> None:
     except Exception as e:
         st.error(f"Erro ao conectar com o Supabase: {e}")
         return
+
+    uniformes = _buscar_tabela("uniformes")
+    opcoes_tamanho = _obter_opcoes_tamanho(uniformes)
 
     tab1, tab2 = st.tabs([
         "Uniformes Cadastrados",
@@ -98,7 +116,6 @@ def render_uniformes(*args, **kwargs) -> None:
                 _limpar_cache_uniformes()
                 st.rerun()
 
-        uniformes = _buscar_tabela("uniformes")
         if uniformes:
             linhas = []
             for u in uniformes:
@@ -132,7 +149,12 @@ def render_uniformes(*args, **kwargs) -> None:
             with c2:
                 descricao = st.text_input("Descrição do Uniforme *", placeholder="EX: CAMISETA OPERACIONAL")
             with c3:
-                tamanho = st.text_input("Tamanho", placeholder="EX: M, G, GG")
+                idx_padrao = opcoes_tamanho.index("G") if "G" in opcoes_tamanho else 0
+                tamanho = st.selectbox(
+                    "Tamanho",
+                    options=opcoes_tamanho,
+                    index=idx_padrao,
+                )
 
             c4, c5, c6 = st.columns(3)
             with c4:
@@ -162,7 +184,7 @@ def render_uniformes(*args, **kwargs) -> None:
             if st.form_submit_button("💾 Salvar Uniforme"):
                 sku_limpo = codigo_sku.strip().upper()
                 desc_limpa = descricao.strip().upper()
-                tam_limpo = tamanho.strip().upper()
+                tam_limpo = str(tamanho or "").strip().upper()
                 cat_limpa = "UNIFORME"
 
                 if not sku_limpo or not desc_limpa:
