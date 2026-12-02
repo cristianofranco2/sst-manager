@@ -489,21 +489,26 @@ def _formatar_periodo_meses(val) -> str:
         return txt
 
 
-def _sugerir_modelo_epi(item_dict: dict, setor: str = "", motivo: str = "") -> str:
-    texto = " ".join(
-        str(x or "")
-        for x in (
-            item_dict.get("descricao"),
-            item_dict.get("nome_epi"),
-            item_dict.get("nome"),
-            item_dict.get("setor"),
-            item_dict.get("observacoes"),
-            setor,
-            motivo,
+def _modelo_epi_explicito(item_dict: dict, troca_dict: dict | None = None) -> str:
+    """Retorna 'CAMARA_FRIA' ou 'PADRAO' apenas quando explicitamente definido nos dados."""
+    for fonte in (troca_dict or {}, item_dict or {}):
+        if not isinstance(fonte, dict):
+            continue
+        raw = (
+            fonte.get("modelo_recibo")
+            or fonte.get("tipo_recibo")
+            or fonte.get("modelo_epi")
+            or fonte.get("classificacao_epi")
+            or fonte.get("tipo_aplicacao")
+            or fonte.get("aplicacao_finalidade")
+            or fonte.get("finalidade")
+            or ""
         )
-    ).lower()
-    if "camara fria" in texto or "câmara fria" in texto or "frio" in texto or "jaqueta" in texto:
-        return "CAMARA_FRIA"
+        norm = _normalizar(raw)
+        if norm in ("camara_fria", "camara fria", "câmara fria", "frio", "agente fisico: frio"):
+            return "CAMARA_FRIA"
+        if norm in ("padrao", "padrão", "epi padrao", "epi padrão", "uso geral", "geral", "normal"):
+            return "PADRAO"
     return "PADRAO"
 
 
@@ -527,6 +532,19 @@ def _marcar_status_impressao(supabase, troca: dict, novo_status: str) -> None:
             supabase.table("historico_trocas_epi").update({"status_impressao": status_limpo}).eq("id", troca.get("id")).execute()
         except Exception:
             pass
+
+
+def _chave_conjunto_recibo(troca: dict, colab_id: str, dt_entrega: date | None) -> str:
+    lote_id = str(
+        troca.get("conjunto_id")
+        or troca.get("lote_entrega_id")
+        or troca.get("grupo_id")
+        or ""
+    ).strip()
+    if lote_id:
+        return f"LOTE::{colab_id}::{lote_id}"
+    data_chave = dt_entrega.isoformat() if dt_entrega else "SEM_DATA"
+    return f"DATA::{colab_id}::{data_chave}"
 
 
 def _montar_historico_colaborador(
@@ -553,6 +571,7 @@ def _montar_historico_colaborador(
         dt_entrega_raw = t.get("data_entrega") or t.get("data_troca") or t.get("created_at")
         dt_entrega = _parse_data(dt_entrega_raw)
         status_imp = _obter_status_impressao(t)
+        conjunto_key = _chave_conjunto_recibo(t, colab_id, dt_entrega)
 
         eh_uniforme = (tipo_mov in ("uniforme", "uniformes")) or bool(uid)
         if eh_uniforme:
@@ -572,11 +591,13 @@ def _montar_historico_colaborador(
                 "Item": rotulo_item,
                 "Data": _formatar_data_br(dt_entrega),
                 "_dt_ordem": dt_entrega or date.min,
+                "_dt_entrega": dt_entrega,
                 "Vencimento": _formatar_data_br(dt_venc_u),
                 "Status": f"{bol_u} {rot_u}",
-                "Recibo": f"{'🖨️ IMPRESSO' if status_imp == 'IMPRESSO' else '⏳ PENDENTE'}",
+                "Recibo": f"{'🟢 IMPRESSO' if status_imp == 'IMPRESSO' else '🔴 PENDENTE'}",
                 "_status_impressao": status_imp,
                 "_permite_recibo": True,
+                "_conjunto_key": conjunto_key,
                 "_troca_raw": t,
                 "_item_dict": u_obj,
                 "_qtd": qtd_val,
@@ -601,17 +622,19 @@ def _montar_historico_colaborador(
                 "Item": nome_e,
                 "Data": _formatar_data_br(dt_entrega),
                 "_dt_ordem": dt_entrega or date.min,
+                "_dt_entrega": dt_entrega,
                 "Vencimento": _formatar_data_br(dt_venc_epi),
                 "Status": f"{bol_epi} {rot_epi}",
-                "Recibo": f"{'🖨️ IMPRESSO' if status_imp == 'IMPRESSO' else '⏳ PENDENTE'}",
+                "Recibo": f"{'🟢 IMPRESSO' if status_imp == 'IMPRESSO' else '🔴 PENDENTE'}",
                 "_status_impressao": status_imp,
                 "_permite_recibo": True,
+                "_conjunto_key": conjunto_key,
                 "_troca_raw": t,
                 "_item_dict": ep,
                 "_qtd": qtd_val,
                 "_ca": ca_e,
                 "_sku": sku_e,
-                "_modelo_sugerido": _sugerir_modelo_epi(ep, setor=setor_colab, motivo=obs_t),
+                "_modelo_sugerido": _modelo_epi_explicito(ep, t),
                 "Detalhes": det_t,
             })
 
@@ -672,6 +695,32 @@ def _montar_historico_colaborador(
 
     itens.sort(key=lambda x: x.get("_dt_ordem") or date.min, reverse=True)
     return itens
+
+
+def _agrupar_conjuntos_recibos(entregas_recibo: list[dict]) -> list[dict]:
+    grupos_dict: dict[str, dict] = {}
+    for ent in entregas_recibo:
+        chave = str(ent.get("_conjunto_key") or f"ITEM::{id(ent)}").strip()
+        dt_ent = ent.get("_dt_entrega") or _parse_data(ent.get("Data"))
+        if chave not in grupos_dict:
+            if chave.startswith("LOTE::"):
+                partes = chave.split("::", 2)
+                rotulo_id = partes[2] if len(partes) > 2 else chave
+                titulo_grupo = f"Conjunto #{rotulo_id} — {_formatar_data_br(dt_ent)}"
+            else:
+                titulo_grupo = f"Conjunto do Dia — {_formatar_data_br(dt_ent)}"
+
+            grupos_dict[chave] = {
+                "chave": chave,
+                "titulo": titulo_grupo,
+                "data_ref": dt_ent,
+                "itens": [],
+            }
+        grupos_dict[chave]["itens"].append(ent)
+
+    grupos = list(grupos_dict.values())
+    grupos.sort(key=lambda g: g.get("data_ref") or date.min, reverse=True)
+    return grupos
 
 
 def _texto_pdf_seguro(texto: str) -> str:
@@ -865,6 +914,7 @@ def _gerar_pdf_recibo_entrega_bytes(
     ca_epi: str = "—",
     sku_item: str = "—",
     motivo_obs: str = "",
+    lista_itens_multiplos: list[dict] | None = None,
 ) -> bytes:
     page_w = 595.0
     page_h = 842.0
@@ -978,14 +1028,20 @@ def _gerar_pdf_recibo_entrega_bytes(
                 y -= 9.2
     else:
         termo_uni = (
-            f"Declaro ter recebido da empresa Globex Armazenagem Multimodal Ltda o uniforme descrito "
-            f"neste recibo, comprometendo-me a utiliza-lo em servico, zelar por sua boa conservacao, "
-            f"limpeza e devolucao quando solicitado ou em caso de desligamento, conforme normas internas."
+            "Declaro sob minha inteira responsabilidade a guarda e conservacao dos uniformes "
+            "constantes neste recibo. Assumo tambem a responsabilidade de devolve-los integralmente "
+            "ou parcialmente, quando solicitado, ou por ocasiao de eventual rescisao de contrato, na "
+            "data do respectivo aviso de qualquer das partes. Tambem estou ciente que, na eventualidade "
+            "de danificar ou extraviar o uniforme por ato doloso ou culposo, estarei sujeito ao "
+            "desconto do valor em meu salario, conforme paragrafo unico do art. 158 da CLT. Tambem "
+            "me comprometo a utiliza-los de forma correta e de acordo com as instrucoes referentes "
+            "ao uso correto, guarda, conservacao e higienizacao, recebidas na presente data, "
+            "fornecidas pela Empresa, bem como cumprir as normas internas da organizacao."
         )
         cmds.append("0.15 0.19 0.25 rg")
         for linha in _quebrar_linhas(termo_uni, 98):
-            cmds.append(f"BT /F1 8 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
-            y -= 10.5
+            cmds.append(f"BT /F1 7.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
+            y -= 9.5
 
     y -= 8.0
     dt_ref = data_entrega or date.today()
@@ -1001,26 +1057,12 @@ def _gerar_pdf_recibo_entrega_bytes(
     cmds.append(f"BT /F1 8 Tf {margin_x + 95.0:.1f} {y - 11.0:.1f} Td ({_escapar_pdf('Assinatura')}) Tj ET")
     y -= 28.0
 
-    if eh_uniforme:
-        col_w = [82.0, 56.0, 219.0, 65.0, usable_w - 422.0]
-        headers = ["Data Entrega", "QTDE", "Uniforme / SKU", "Ref.", "Assinatura"]
-        valores = [
-            _formatar_data_br(dt_ref),
-            str(int(quantidade)),
-            f"{item_nome}" + (f" (SKU: {sku_item})" if sku_item and sku_item != "—" else ""),
-            "UNIFORME",
-            "",
-        ]
-    else:
-        col_w = [82.0, 56.0, 219.0, 65.0, usable_w - 422.0]
-        headers = ["Data Entrega", "QTDE", "Tipo de E.P.I.", "CA do EPI", "Assinatura"]
-        valores = [
-            _formatar_data_br(dt_ref),
-            str(int(quantidade)),
-            item_nome,
-            ca_epi or "—",
-            "",
-        ]
+    col_w = [82.0, 56.0, 219.0, 65.0, usable_w - 422.0]
+    headers = (
+        ["Data Entrega", "QTDE", "Uniforme / SKU", "Ref.", "Assinatura"]
+        if eh_uniforme
+        else ["Data Entrega", "QTDE", "Tipo de E.P.I.", "CA do EPI", "Assinatura"]
+    )
 
     h_hdr = 20.0
     bot_hdr = y - h_hdr
@@ -1038,23 +1080,53 @@ def _gerar_pdf_recibo_entrega_bytes(
         cmds.append(f"BT /F2 7.5 Tf {x_cur + 4:.1f} {bot_hdr + 6.5:.1f} Td ({_escapar_pdf(h_txt)}) Tj ET")
         x_cur += col_w[i_c]
 
-    h_row = 28.0
-    bot_row = bot_hdr - h_row
-    cmds.append("1.00 1.00 1.00 rg")
-    cmds.append(f"{margin_x:.1f} {bot_row:.1f} {usable_w:.1f} {h_row:.1f} re f")
-    cmds.append("0.78 0.82 0.87 RG 0.6 w")
-    cmds.append(f"{margin_x:.1f} {bot_row:.1f} {usable_w:.1f} {h_row:.1f} re S")
+    y = bot_hdr
 
-    x_cur = margin_x
-    cmds.append("0.11 0.15 0.21 rg")
-    for i_c, val_txt in enumerate(valores):
-        if i_c > 0:
-            cmds.append(f"{x_cur:.1f} {bot_row:.1f} m {x_cur:.1f} {bot_hdr:.1f} l S")
-        lin_v = _quebrar_linhas(val_txt, 34 if i_c == 2 else 14)[0]
-        cmds.append(f"BT /F1 7.5 Tf {x_cur + 4:.1f} {bot_row + 10.5:.1f} Td ({_escapar_pdf(lin_v)}) Tj ET")
-        x_cur += col_w[i_c]
+    linhas_tabela = []
+    if lista_itens_multiplos:
+        for item_m in lista_itens_multiplos:
+            dt_m = _parse_data(item_m.get("Data")) or dt_ref
+            qtd_m = str(int(item_m.get("_qtd") or 1))
+            nome_m = str(item_m.get("Item") or "ITEM").strip()
+            ca_m = str(item_m.get("_ca") or "—").strip()
+            sku_m = str(item_m.get("_sku") or "—").strip()
 
-    y = bot_row - 14.0
+            if eh_uniforme:
+                desc_col = f"{nome_m}" + (f" (SKU: {sku_m})" if sku_m and sku_m != "—" else "")
+                ref_col = "UNIFORME"
+            else:
+                desc_col = nome_m
+                ref_col = ca_m or "—"
+
+            linhas_tabela.append([_formatar_data_br(dt_m), qtd_m, desc_col, ref_col, ""])
+    else:
+        if eh_uniforme:
+            desc_col = f"{item_nome}" + (f" (SKU: {sku_item})" if sku_item and sku_item != "—" else "")
+            ref_col = "UNIFORME"
+        else:
+            desc_col = item_nome
+            ref_col = ca_epi or "—"
+        linhas_tabela.append([_formatar_data_br(dt_ref), str(int(quantidade)), desc_col, ref_col, ""])
+
+    for valores in linhas_tabela:
+        h_row = 26.0
+        bot_row = y - h_row
+        cmds.append("1.00 1.00 1.00 rg")
+        cmds.append(f"{margin_x:.1f} {bot_row:.1f} {usable_w:.1f} {h_row:.1f} re f")
+        cmds.append("0.78 0.82 0.87 RG 0.6 w")
+        cmds.append(f"{margin_x:.1f} {bot_row:.1f} {usable_w:.1f} {h_row:.1f} re S")
+
+        x_cur = margin_x
+        cmds.append("0.11 0.15 0.21 rg")
+        for i_c, val_txt in enumerate(valores):
+            if i_c > 0:
+                cmds.append(f"{x_cur:.1f} {bot_row:.1f} m {x_cur:.1f} {y:.1f} l S")
+            lin_v = _quebrar_linhas(val_txt, 34 if i_c == 2 else 14)[0]
+            cmds.append(f"BT /F1 7.5 Tf {x_cur + 4:.1f} {bot_row + 9.5:.1f} Td ({_escapar_pdf(lin_v)}) Tj ET")
+            x_cur += col_w[i_c]
+        y = bot_row
+
+    y -= 14.0
     if motivo_obs:
         cmds.append("0.32 0.36 0.42 rg")
         for l_obs in _quebrar_linhas(f"Observacoes / Motivo: {motivo_obs}", 96):
@@ -1305,12 +1377,12 @@ def _conteudo_dialog_troca_item(
 
     modelo_escolhido = "UNIFORME"
     if not eh_uniforme:
-        sug = _sugerir_modelo_epi(item_dict, setor=resumo_colab.get("setor", ""), motivo=motivo_troca)
+        modelo_padrao = _modelo_epi_explicito(item_dict)
         modelo_escolhido = st.selectbox(
             "Modelo do Recibo de EPI",
             options=["PADRAO", "CAMARA_FRIA"],
-            index=1 if sug == "CAMARA_FRIA" else 0,
-            format_func=lambda m: "Modelo 2 — Câmara Fria (Agente Físico: Frio)" if m == "CAMARA_FRIA" else "Modelo 1 — EPI Padrão",
+            index=1 if modelo_padrao == "CAMARA_FRIA" else 0,
+            format_func=lambda m: "Câmara Fria (Agente Físico: Frio)" if m == "CAMARA_FRIA" else "Ficha de EPI Normal",
             key=f"mod_recibo_{chave_base}",
         )
 
@@ -1386,7 +1458,7 @@ def _conteudo_dialog_troca_item(
             fechar_cb()
             st.session_state["msg_relatorio_colab"] = {
                 "tipo": "success",
-                "texto": f"TROCA DE {nome_exibicao} ({int(qtd_troca)} UN.) REGISTRADA PARA {nome_colab}! {msg_inv} RECIBO DISPONÍVEL ABAIXO (STATUS: PENDENTE ATÉ IMPRIMIR).",
+                "texto": f"TROCA DE {nome_exibicao} ({int(qtd_troca)} UN.) REGISTRADA PARA {nome_colab}! {msg_inv} RECIBO PENDENTE NA TELA DE RECIBOS.",
             }
             _limpar_cache()
             st.rerun()
@@ -1411,7 +1483,7 @@ def _conteudo_dialog_renovar(
 ) -> None:
     chave_base = f"{tabela_destino}_{colab_sel_id}_{re.sub(r'[^a-zA-Z0-9]', '_', nome_item)}"
     hoje_dt = date.today()
-    st.caption(f"{tipo_label}: **{nome_item}** (Exames e Treinamentos não exigem assinatura de recibo)")
+    st.caption(f"{tipo_label}: **{nome_item}** (Exames e Treinamentos não geram recibo)")
 
     data_real = st.date_input(
         "Data de Realização / Conclusão",
@@ -1580,7 +1652,6 @@ def render_relatorio_colaborador() -> None:
             key="select_colab_relatorio",
         )
 
-    colab_atual = mapa_colabs.get(colab_sel_id, {})
     info_atual = mapa_info_colabs.get(colab_sel_id, {})
     funcao_id = info_atual.get("funcao_id")
     nome_funcao = info_atual.get("nome_funcao", "—")
@@ -1656,10 +1727,13 @@ def render_relatorio_colaborador() -> None:
     exames_do_colab = [
         ex for ex in exames_colab if str(ex.get("colaborador_id") or "").strip() == colab_sel_id
     ]
+    entregas_recibo = [h for h in historico_itens if h.get("_permite_recibo")]
+    conjuntos_recibos = _agrupar_conjuntos_recibos(entregas_recibo)
 
-    tab1, tab2, tab3 = st.tabs([
+    tab1, tab2, tab3, tab4 = st.tabs([
         "👤 Visão por Colaborador",
-        "🕒 Histórico do Colaborador (PDF e Recibos)",
+        "🧾 Recibos",
+        "🕒 Histórico do Colaborador (PDF)",
         "📊 Relatório por Período",
     ])
 
@@ -1997,6 +2071,188 @@ def render_relatorio_colaborador() -> None:
             st.info("NENHUM TREINAMENTO CADASTRADO OU VINCULADO.")
 
     with tab2:
+        st.subheader("🧾 Recibos por Conjunto de Ações")
+        st.caption(
+            "Cada conjunto agrupa entregas de **EPIs** e **Uniformes** realizadas no mesmo lote/data para o colaborador. "
+            "Exames e treinamentos não geram recibo."
+        )
+
+        if conjuntos_recibos:
+            filtro_status_rec = st.radio(
+                "Status de impressão",
+                options=["TODOS", "🔴 PENDENTES", "🟢 IMPRESSOS"],
+                horizontal=True,
+                key=f"filtro_status_rec_{colab_sel_id}",
+            )
+
+            for idx_g, grupo in enumerate(conjuntos_recibos):
+                itens_g = grupo["itens"]
+                todos_impressos = all(
+                    _obter_status_impressao(it.get("_troca_raw") or {}) == "IMPRESSO"
+                    for it in itens_g
+                )
+                if filtro_status_rec == "🔴 PENDENTES" and todos_impressos:
+                    continue
+                if filtro_status_rec == "🟢 IMPRESSOS" and not todos_impressos:
+                    continue
+
+                bol_grupo = "🟢" if todos_impressos else "🔴"
+                rot_grupo = "IMPRESSO" if todos_impressos else "PENDENTE"
+
+                with st.container(border=True):
+                    h_col1, h_col2, h_col3 = st.columns([3.0, 1.5, 1.5])
+                    h_col1.markdown(f"### {bol_grupo} {grupo['titulo']}")
+                    h_col2.markdown(f"**Status:**  \n{bol_grupo} {rot_grupo}")
+                    h_col3.markdown(f"**Itens no conjunto:**  \n{len(itens_g)}")
+
+                    epis_marcados_padrao: list[dict] = []
+                    epis_marcados_frio: list[dict] = []
+                    uniformes_marcados: list[dict] = []
+                    trocas_selecionadas: list[dict] = []
+
+                    for idx_i, it in enumerate(itens_g):
+                        t_raw = it.get("_troca_raw") or {}
+                        t_id = str(t_raw.get("id") or f"{idx_g}_{idx_i}").strip()
+                        eh_uni = it.get("Categoria") == "UNIFORMES"
+                        st_imp = _obter_status_impressao(t_raw)
+                        bol_item = "🟢" if st_imp == "IMPRESSO" else "🔴"
+
+                        c_chk, c_desc, c_mod, c_st = st.columns([0.55, 2.75, 1.9, 1.1])
+                        marcado = c_chk.checkbox(
+                            "Selecionar",
+                            value=(st_imp == "PENDENTE"),
+                            label_visibility="collapsed",
+                            key=f"chk_rec_{colab_sel_id}_{grupo['chave']}_{t_id}_{idx_i}",
+                        )
+                        c_desc.markdown(
+                            f"**{it.get('Item')}** ({it.get('Categoria')})  \n"
+                            f"{it.get('Detalhes')}"
+                        )
+
+                        if eh_uni:
+                            c_mod.markdown("**Modelo:**  \nRecibo Simples (Uniforme)")
+                            if marcado:
+                                uniformes_marcados.append(it)
+                                trocas_selecionadas.append(t_raw)
+                        else:
+                            mod_inicial = _modelo_epi_explicito(it.get("_item_dict") or {}, t_raw)
+                            mod_epi = c_mod.selectbox(
+                                "Modelo EPI",
+                                options=["PADRAO", "CAMARA_FRIA"],
+                                index=1 if mod_inicial == "CAMARA_FRIA" else 0,
+                                format_func=lambda m: "Câmara Fria (Agente Físico: Frio)" if m == "CAMARA_FRIA" else "Ficha de EPI Normal",
+                                key=f"sel_mod_rec_{colab_sel_id}_{grupo['chave']}_{t_id}_{idx_i}",
+                            )
+                            if marcado:
+                                if mod_epi == "CAMARA_FRIA":
+                                    epis_marcados_frio.append(it)
+                                else:
+                                    epis_marcados_padrao.append(it)
+                                trocas_selecionadas.append(t_raw)
+
+                        c_st.markdown(f"**Recibo:**  \n{bol_item} {st_imp}")
+
+                    st.markdown("---")
+                    dt_grupo = grupo.get("data_ref") or date.today()
+                    a_col1, a_col2, a_col3, a_col4 = st.columns([1.4, 1.4, 1.4, 1.4])
+
+                    if epis_marcados_padrao:
+                        pdf_padrao = _gerar_pdf_recibo_entrega_bytes(
+                            categoria="EPI",
+                            modelo_epi="PADRAO",
+                            resumo_colab=resumo_colab,
+                            item_nome=epis_marcados_padrao[0].get("Item", "EPI"),
+                            quantidade=int(epis_marcados_padrao[0].get("_qtd") or 1),
+                            data_entrega=dt_grupo,
+                            ca_epi=str(epis_marcados_padrao[0].get("_ca") or "—"),
+                            lista_itens_multiplos=epis_marcados_padrao,
+                        )
+                        if a_col1.download_button(
+                            label=f"📄 EPI Normal ({len(epis_marcados_padrao)})",
+                            data=pdf_padrao,
+                            file_name=f"recibo_epi_normal_{dt_grupo.strftime('%Y%m%d')}.pdf",
+                            mime="application/pdf",
+                            key=f"dl_epi_norm_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            use_container_width=True,
+                        ):
+                            for tr_s in trocas_selecionadas:
+                                _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
+                            _limpar_cache()
+                            st.rerun()
+
+                    if epis_marcados_frio:
+                        pdf_frio = _gerar_pdf_recibo_entrega_bytes(
+                            categoria="EPI",
+                            modelo_epi="CAMARA_FRIA",
+                            resumo_colab=resumo_colab,
+                            item_nome=epis_marcados_frio[0].get("Item", "EPI"),
+                            quantidade=int(epis_marcados_frio[0].get("_qtd") or 1),
+                            data_entrega=dt_grupo,
+                            ca_epi=str(epis_marcados_frio[0].get("_ca") or "—"),
+                            lista_itens_multiplos=epis_marcados_frio,
+                        )
+                        if a_col2.download_button(
+                            label=f"❄️ Câmara Fria ({len(epis_marcados_frio)})",
+                            data=pdf_frio,
+                            file_name=f"recibo_camara_fria_{dt_grupo.strftime('%Y%m%d')}.pdf",
+                            mime="application/pdf",
+                            key=f"dl_epi_frio_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            use_container_width=True,
+                        ):
+                            for tr_s in trocas_selecionadas:
+                                _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
+                            _limpar_cache()
+                            st.rerun()
+
+                    if uniformes_marcados:
+                        pdf_uni = _gerar_pdf_recibo_entrega_bytes(
+                            categoria="UNIFORME",
+                            modelo_epi="UNIFORME",
+                            resumo_colab=resumo_colab,
+                            item_nome=uniformes_marcados[0].get("Item", "UNIFORME"),
+                            quantidade=int(uniformes_marcados[0].get("_qtd") or 1),
+                            data_entrega=dt_grupo,
+                            sku_item=str(uniformes_marcados[0].get("_sku") or "—"),
+                            lista_itens_multiplos=uniformes_marcados,
+                        )
+                        if a_col3.download_button(
+                            label=f"👕 Uniforme ({len(uniformes_marcados)})",
+                            data=pdf_uni,
+                            file_name=f"recibo_uniforme_{dt_grupo.strftime('%Y%m%d')}.pdf",
+                            mime="application/pdf",
+                            key=f"dl_uni_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            use_container_width=True,
+                        ):
+                            for tr_s in trocas_selecionadas:
+                                _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
+                            _limpar_cache()
+                            st.rerun()
+
+                    if not todos_impressos:
+                        if a_col4.button(
+                            "🟢 Marcar Impresso",
+                            key=f"btn_imp_grupo_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            use_container_width=True,
+                        ):
+                            alvos = trocas_selecionadas or [it.get("_troca_raw") or {} for it in itens_g]
+                            for tr_s in alvos:
+                                _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
+                            _limpar_cache()
+                            st.rerun()
+                    else:
+                        if a_col4.button(
+                            "🔴 Marcar Pendente",
+                            key=f"btn_pend_grupo_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            use_container_width=True,
+                        ):
+                            for it in itens_g:
+                                _marcar_status_impressao(supabase, it.get("_troca_raw") or {}, "PENDENTE")
+                            _limpar_cache()
+                            st.rerun()
+        else:
+            st.info("NENHUMA ENTREGA DE EPI OU UNIFORME REGISTRADA PARA GERAÇÃO DE RECIBO.")
+
+    with tab3:
         st.subheader("🕒 Histórico do Colaborador")
         if historico_itens:
             cols_hist = ["Tipo", "Item", "Data", "Vencimento", "Status", "Recibo", "Detalhes"]
@@ -2016,88 +2272,10 @@ def render_relatorio_colaborador() -> None:
                 mime="application/pdf",
                 key="btn_baixar_pdf_colab",
             )
-
-            entregas_recibo = [h for h in historico_itens if h.get("_permite_recibo")]
-            st.markdown("---")
-            st.subheader("🧾 Recibos de Entrega por Item (Assinatura do Colaborador)")
-            st.caption(
-                "Disponíveis para impressão a qualquer momento para **EPIs** e **Uniformes** (Exames e Treinamentos não possuem recibo)."
-            )
-
-            if entregas_recibo:
-                for idx_r, ent in enumerate(entregas_recibo):
-                    t_raw = ent.get("_troca_raw") or {}
-                    t_id = str(t_raw.get("id") or idx_r).strip()
-                    cat_r = ent.get("Categoria", "EPIS")
-                    eh_uni_r = cat_r == "UNIFORMES"
-                    dt_ent_r = _parse_data(ent.get("Data")) or date.today()
-                    status_imp_atual = _obter_status_impressao(t_raw)
-                    modelo_salvo = str(t_raw.get("modelo_recibo") or ent.get("_modelo_sugerido") or "PADRAO").upper()
-
-                    with st.container(border=True):
-                        c_info, c_mod, c_act = st.columns([2.6, 1.8, 1.8])
-                        badge_imp = "🖨️ IMPRESSO" if status_imp_atual == "IMPRESSO" else "⏳ PENDENTE"
-                        c_info.markdown(
-                            f"**{ent.get('Item')}** — {ent.get('Data')}  \n"
-                            f"{ent.get('Detalhes')} | **Recibo:** {badge_imp}"
-                        )
-
-                        if not eh_uni_r:
-                            mod_sel = c_mod.selectbox(
-                                "Modelo EPI",
-                                options=["PADRAO", "CAMARA_FRIA"],
-                                index=1 if modelo_salvo == "CAMARA_FRIA" else 0,
-                                format_func=lambda m: "Modelo 2 — Câmara Fria" if m == "CAMARA_FRIA" else "Modelo 1 — EPI Padrão",
-                                key=f"sel_mod_hist_{colab_sel_id}_{t_id}_{idx_r}",
-                            )
-                        else:
-                            mod_sel = "UNIFORME"
-                            c_mod.markdown("**Modelo:**  \nRecibo de Uniforme")
-
-                        pdf_indiv = _gerar_pdf_recibo_entrega_bytes(
-                            categoria="UNIFORME" if eh_uni_r else "EPI",
-                            modelo_epi=mod_sel,
-                            resumo_colab=resumo_colab,
-                            item_nome=str(ent.get("Item") or "ITEM"),
-                            quantidade=int(ent.get("_qtd") or 1),
-                            data_entrega=dt_ent_r,
-                            ca_epi=str(ent.get("_ca") or "—"),
-                            sku_item=str(ent.get("_sku") or "—"),
-                            motivo_obs=str(t_raw.get("motivo") or t_raw.get("observacoes") or ""),
-                        )
-
-                        nome_pdf_indiv = (
-                            f"recibo_{'uniforme' if eh_uni_r else 'epi'}_"
-                            f"{re.sub(r'[^a-zA-Z0-9]', '_', str(ent.get('Item') or 'item'))}_{dt_ent_r.strftime('%Y%m%d')}.pdf"
-                        )
-
-                        if c_act.download_button(
-                            label="🖨️ Imprimir Recibo",
-                            data=pdf_indiv,
-                            file_name=nome_pdf_indiv,
-                            mime="application/pdf",
-                            key=f"dl_recibo_hist_{colab_sel_id}_{t_id}_{idx_r}",
-                            use_container_width=True,
-                        ):
-                            _marcar_status_impressao(supabase, t_raw, "IMPRESSO")
-                            _limpar_cache()
-                            st.rerun()
-
-                        if status_imp_atual == "IMPRESSO":
-                            if c_act.button(
-                                "↩️ Marcar Pendente",
-                                key=f"btn_pend_hist_{colab_sel_id}_{t_id}_{idx_r}",
-                                use_container_width=True,
-                            ):
-                                _marcar_status_impressao(supabase, t_raw, "PENDENTE")
-                                _limpar_cache()
-                                st.rerun()
-            else:
-                st.info("NENHUMA ENTREGA DE EPI OU UNIFORME REGISTRADA PARA GERAÇÃO DE RECIBO.")
         else:
             st.info("NENHUM HISTÓRICO DE TROCA DE EPI / UNIFORME, EXAME OU TREINAMENTO REGISTRADO PARA ESTE COLABORADOR.")
 
-    with tab3:
+    with tab4:
         st.subheader("📊 Relatório por Período")
         f1, f2, f3, f4 = st.columns([1.4, 1.8, 1.3, 1.3])
         with f1:
