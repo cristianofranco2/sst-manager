@@ -107,7 +107,7 @@ def render_uniformes(*args, **kwargs) -> None:
                     if u.get("durabilidade_dias") is not None
                     else u.get("durabilidade")
                 )
-                tipo_val = str(u.get("tipo_item") or u.get("modelo_recibo") or "UNIFORME").strip().upper()
+                tipo_val = str(u.get("tipo") or u.get("tipo_item") or u.get("modelo_recibo") or "UNIFORME").strip().upper()
                 linhas.append({
                     "Código SKU": str(u.get("codigo_sku") or u.get("sku") or "—").strip().upper(),
                     "Descrição": str(u.get("descricao") or u.get("nome") or "—").strip().upper(),
@@ -177,6 +177,7 @@ def render_uniformes(*args, **kwargs) -> None:
                             "tamanho": tam_limpo,
                             "durabilidade_dias": int(durabilidade_dias),
                             "durabilidade": int(durabilidade_dias),
+                            "tipo": "UNIFORME",
                             "tipo_item": "UNIFORME",
                             "tipo_aplicacao": "UNIFORME",
                             "classificacao_epi": "UNIFORME",
@@ -191,7 +192,7 @@ def render_uniformes(*args, **kwargs) -> None:
                             supabase,
                             "uniformes",
                             payload_uni,
-                            protegidas={"codigo_sku", "descricao", "tipo_item"},
+                            protegidas={"codigo_sku", "descricao", "tipo", "tipo_item"},
                         )
 
                         uni_id = None
@@ -201,6 +202,7 @@ def render_uniformes(*args, **kwargs) -> None:
                         if int(quantidade_inicial) > 0 and uni_id is not None:
                             payload_inv = {
                                 "uniforme_id": uni_id,
+                                "tipo": "UNIFORME",
                                 "tipo_item": "UNIFORME",
                                 "categoria": "UNIFORME",
                                 "codigo_lote": f"INICIAL-{sku_limpo}",
