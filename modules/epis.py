@@ -9,6 +9,7 @@ from ui_components import render_cabecalho_modulo
 DATA_MIN_CALENDARIO = date(1900, 1, 1)
 DATA_MAX_CALENDARIO = date(2100, 12, 31)
 CHAVE_MSG_EPI = "msg_feedback_epi"
+OPCOES_FINALIDADE_TIPO = ("USO GERAL", "CAMARA FRIA", "UNIFORME")
 
 
 @st.cache_data(ttl=15, show_spinner=False)
@@ -99,6 +100,24 @@ def _exibir_mensagem_pendente() -> None:
         st.success(texto)
 
 
+def _normalizar_finalidade_banco(valor_raw: str) -> str:
+    limpo = " ".join(str(valor_raw or "").strip().upper().split())
+    if limpo == "USO GERAL" or limpo.startswith("USO GERAL"):
+        return "USO GERAL"
+    if limpo in ("CAMARA FRIA", "CÂMARA FRIA", "CAMARA_FRIA") or limpo.startswith(("CAMARA FRIA", "CÂMARA FRIA")):
+        return "CAMARA FRIA"
+    return "UNIFORME"
+
+
+def _rotulo_finalidade_ui(valor_raw: str) -> str:
+    norm = _normalizar_finalidade_banco(valor_raw)
+    if norm == "CAMARA FRIA":
+        return "Câmara Fria"
+    if norm == "UNIFORME":
+        return "Uniforme"
+    return "Uso Geral"
+
+
 def render_epis() -> None:
     render_cabecalho_modulo("🥽 Cadastro de EPIs")
     _exibir_mensagem_pendente()
@@ -132,6 +151,15 @@ def render_epis() -> None:
                     if e.get("durabilidade_dias") is not None
                     else e.get("durabilidade")
                 )
+                fin_raw = (
+                    e.get("tipo_aplicacao")
+                    or e.get("classificacao_epi")
+                    or e.get("modelo_recibo")
+                    or e.get("aplicacao_finalidade")
+                    or e.get("finalidade")
+                    or e.get("aplicacao")
+                    or "UNIFORME"
+                )
                 linhas.append({
                     "Código SKU": str(e.get("codigo_sku") or e.get("sku") or "—").strip().upper(),
                     "Descrição do EPI": str(
@@ -141,9 +169,7 @@ def render_epis() -> None:
                     "CA": str(e.get("numero_ca") or e.get("ca") or "—").strip().upper(),
                     "Validade CA": _formatar_data_br(e.get("data_validade_ca") or e.get("validade_ca")),
                     "Durabilidade (dias)": int(dur_val) if dur_val is not None else 180,
-                    "Aplicação / Finalidade": str(
-                        e.get("aplicacao_finalidade") or e.get("finalidade") or e.get("aplicacao") or "—"
-                    ).strip().upper(),
+                    "Finalidade / Tipo": _normalizar_finalidade_banco(str(fin_raw)),
                     "Categoria": str(e.get("categoria") or "—").strip().upper(),
                     "Estoque Mínimo": int(e.get("estoque_minimo") or 0),
                 })
@@ -199,18 +225,30 @@ def render_epis() -> None:
                     step=1,
                 )
 
-            aplicacao_finalidade = st.text_input(
-                "Aplicação / Finalidade *",
-                placeholder="EX: MANUSEIO DE CARGAS E PRODUTOS QUÍMICOS NO ARMAZÉM",
-            )
+            f1, f2 = st.columns([1.4, 2.6])
+            with f1:
+                finalidade_tipo = st.selectbox(
+                    "Finalidade / Classificação *",
+                    options=list(OPCOES_FINALIDADE_TIPO),
+                    format_func=_rotulo_finalidade_ui,
+                )
+            with f2:
+                aplicacao_finalidade = st.text_input(
+                    "Aplicação / Finalidade *",
+                    placeholder="EX: MANUSEIO DE CARGAS E PRODUTOS NO ARMAZÉM",
+                )
 
             if st.form_submit_button("💾 Salvar EPI"):
                 sku_limpo = codigo_sku.strip().upper()
                 desc_limpa = descricao_epi.strip().upper()
                 ca_limpo = numero_ca.strip().upper()
-                finalidade_limpa = aplicacao_finalidade.strip().upper()
+                tipo_recibo_limpo = _normalizar_finalidade_banco(finalidade_tipo)
+                detalhe_fin = aplicacao_finalidade.strip().upper()
+                finalidade_completa = (
+                    f"{tipo_recibo_limpo} - {detalhe_fin}" if detalhe_fin else tipo_recibo_limpo
+                )
 
-                if not sku_limpo or not desc_limpa or not ca_limpo or not finalidade_limpa:
+                if not sku_limpo or not desc_limpa or not ca_limpo or not finalidade_completa:
                     st.warning(
                         "Preencha todos os campos obrigatórios: Código SKU, Descrição do EPI, Número do CA, Validade do CA e Aplicação / Finalidade."
                     )
@@ -229,9 +267,16 @@ def render_epis() -> None:
                             "validade_ca": str(validade_ca),
                             "durabilidade_dias": int(durabilidade_dias),
                             "durabilidade": int(durabilidade_dias),
-                            "aplicacao_finalidade": finalidade_limpa,
-                            "finalidade": finalidade_limpa,
-                            "aplicacao": finalidade_limpa,
+                            "tipo_aplicacao": tipo_recibo_limpo,
+                            "classificacao_epi": tipo_recibo_limpo,
+                            "modelo_recibo": (
+                                "CAMARA_FRIA"
+                                if tipo_recibo_limpo == "CAMARA FRIA"
+                                else ("UNIFORME" if tipo_recibo_limpo == "UNIFORME" else "PADRAO")
+                            ),
+                            "aplicacao_finalidade": finalidade_completa,
+                            "finalidade": finalidade_completa,
+                            "aplicacao": finalidade_completa,
                             "categoria": categoria.strip().upper(),
                             "estoque_minimo": int(estoque_minimo),
                         }
@@ -252,7 +297,7 @@ def render_epis() -> None:
                                 "codigo_lote": f"INICIAL-{sku_limpo}",
                                 "quantidade_disponivel": int(quantidade_inicial),
                                 "data_entrada": str(date.today()),
-                                "observacoes": f"SALDO INICIAL NO CADASTRO DO EPI - {finalidade_limpa}",
+                                "observacoes": f"SALDO INICIAL NO CADASTRO DO EPI - {finalidade_completa}",
                             }
                             _inserir_com_fallback(
                                 supabase,
@@ -263,7 +308,7 @@ def render_epis() -> None:
 
                         st.session_state[CHAVE_MSG_EPI] = {
                             "tipo": "success",
-                            "texto": f"EPI '{desc_limpa}' ({sku_limpo}) SALVO COM SUCESSO!",
+                            "texto": f"EPI '{desc_limpa}' ({sku_limpo}) SALVO COMO {tipo_recibo_limpo}!",
                         }
                         _limpar_cache_epis()
                         st.rerun()
