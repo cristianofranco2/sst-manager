@@ -489,27 +489,35 @@ def _formatar_periodo_meses(val) -> str:
         return txt
 
 
-def _modelo_epi_explicito(item_dict: dict, troca_dict: dict | None = None) -> str:
-    """Retorna 'CAMARA_FRIA' ou 'PADRAO' apenas quando explicitamente definido nos dados."""
+def _classificacao_banco(item_dict: dict, troca_dict: dict | None = None, eh_uniforme_item: bool = False) -> str:
+    """Retorna 'PADRAO', 'CAMARA_FRIA' ou 'UNIFORME'. Tudo que não for Uso Geral ou Câmara Fria é UNIFORME."""
+    if eh_uniforme_item:
+        return "UNIFORME"
+
     for fonte in (troca_dict or {}, item_dict or {}):
         if not isinstance(fonte, dict):
             continue
-        raw = (
-            fonte.get("modelo_recibo")
-            or fonte.get("tipo_recibo")
-            or fonte.get("modelo_epi")
-            or fonte.get("classificacao_epi")
-            or fonte.get("tipo_aplicacao")
-            or fonte.get("aplicacao_finalidade")
-            or fonte.get("finalidade")
-            or ""
-        )
-        norm = _normalizar(raw)
-        if norm in ("camara_fria", "camara fria", "câmara fria", "frio", "agente fisico: frio"):
-            return "CAMARA_FRIA"
-        if norm in ("padrao", "padrão", "epi padrao", "epi padrão", "uso geral", "geral", "normal"):
-            return "PADRAO"
-    return "PADRAO"
+        for chave in (
+            "modelo_recibo",
+            "tipo_aplicacao",
+            "classificacao_epi",
+            "aplicacao_finalidade",
+            "finalidade",
+            "aplicacao",
+            "tipo_recibo",
+            "modelo_epi",
+        ):
+            norm = _normalizar(fonte.get(chave) or "")
+            if not norm:
+                continue
+            if norm in ("camara_fria", "camara fria", "câmara fria") or norm.startswith(("camara fria", "câmara fria")):
+                return "CAMARA_FRIA"
+            if norm in ("padrao", "padrão", "uso geral") or norm.startswith(("uso geral", "padrao", "padrão")):
+                return "PADRAO"
+            if norm in ("uniforme", "uniformes") or norm.startswith("uniforme"):
+                return "UNIFORME"
+
+    return "UNIFORME"
 
 
 def _obter_status_impressao(troca: dict) -> str:
@@ -573,8 +581,8 @@ def _montar_historico_colaborador(
         status_imp = _obter_status_impressao(t)
         conjunto_key = _chave_conjunto_recibo(t, colab_id, dt_entrega)
 
-        eh_uniforme = (tipo_mov in ("uniforme", "uniformes")) or bool(uid)
-        if eh_uniforme:
+        eh_uniforme_cadastro = (tipo_mov in ("uniforme", "uniformes")) or bool(uid)
+        if eh_uniforme_cadastro:
             u_obj = mapa_uniformes.get(uid, {})
             nome_u = str(u_obj.get("descricao") or u_obj.get("nome") or "UNIFORME").strip().upper()
             tam_u = str(u_obj.get("tamanho") or "").strip().upper()
@@ -603,7 +611,7 @@ def _montar_historico_colaborador(
                 "_qtd": qtd_val,
                 "_ca": "—",
                 "_sku": sku_u,
-                "_modelo_sugerido": "UNIFORME",
+                "_modelo_classificado": "UNIFORME",
                 "Detalhes": det_u,
             })
         else:
@@ -615,10 +623,13 @@ def _montar_historico_colaborador(
             dt_venc_epi = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else None
             bol_epi, rot_epi = _indicador_vencimento(dt_venc_epi)
             det_t = f"QTD: {qtd_val} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
+            mod_class = _classificacao_banco(ep, t, eh_uniforme_item=False)
+            cat_exib = "UNIFORMES" if mod_class == "UNIFORME" else "EPIS"
+            tipo_exib = "TROCA DE UNIFORME" if mod_class == "UNIFORME" else "TROCA DE EPI"
             itens.append({
                 "Colaborador": nome_colab,
-                "Categoria": "EPIS",
-                "Tipo": "TROCA DE EPI",
+                "Categoria": cat_exib,
+                "Tipo": tipo_exib,
                 "Item": nome_e,
                 "Data": _formatar_data_br(dt_entrega),
                 "_dt_ordem": dt_entrega or date.min,
@@ -634,7 +645,7 @@ def _montar_historico_colaborador(
                 "_qtd": qtd_val,
                 "_ca": ca_e,
                 "_sku": sku_e,
-                "_modelo_sugerido": _modelo_epi_explicito(ep, t),
+                "_modelo_classificado": mod_class,
                 "Detalhes": det_t,
             })
 
@@ -930,8 +941,9 @@ def _gerar_pdf_recibo_entrega_bytes(
         logo_draw_w = iw * prop
         logo_draw_h = ih * prop
 
-    eh_uniforme = _normalizar(categoria) == "uniforme"
-    eh_camara_fria = (not eh_uniforme) and (_normalizar(modelo_epi) == "camara_fria")
+    mod_norm = _normalizar(modelo_epi)
+    eh_uniforme = (_normalizar(categoria) == "uniforme") or (mod_norm == "uniforme")
+    eh_camara_fria = (not eh_uniforme) and (mod_norm == "camara_fria")
 
     if eh_uniforme:
         titulo_doc = "RECIBO DE ENTREGA DE UNIFORME"
@@ -1342,7 +1354,9 @@ def _conteudo_dialog_troca_item(
     fechar_cb,
 ) -> None:
     nome_colab = resumo_colab.get("colaborador", "-")
-    eh_uniforme = _normalizar(categoria_item) == "uniforme"
+    eh_uniforme_cat = _normalizar(categoria_item) == "uniforme"
+    mod_classificado = _classificacao_banco(item_dict, None, eh_uniforme_item=eh_uniforme_cat)
+    eh_uniforme = eh_uniforme_cat or (mod_classificado == "UNIFORME")
     rotulo_cat = "UNIFORME" if eh_uniforme else "EPI"
     nome_item_str = str(
         item_dict.get("descricao") or item_dict.get("nome_epi") or item_dict.get("nome") or rotulo_cat
@@ -1375,16 +1389,7 @@ def _conteudo_dialog_troca_item(
         "Motivo / Obs.", placeholder="EX: TROCA PERIÓDICA", key=f"m_troca_{chave_base}"
     )
 
-    modelo_escolhido = "UNIFORME"
-    if not eh_uniforme:
-        modelo_padrao = _modelo_epi_explicito(item_dict)
-        modelo_escolhido = st.selectbox(
-            "Modelo do Recibo de EPI",
-            options=["PADRAO", "CAMARA_FRIA"],
-            index=1 if modelo_padrao == "CAMARA_FRIA" else 0,
-            format_func=lambda m: "Câmara Fria (Agente Físico: Frio)" if m == "CAMARA_FRIA" else "Ficha de EPI Normal",
-            key=f"mod_recibo_{chave_base}",
-        )
+    modelo_escolhido = mod_classificado
 
     novo_venc_prev = data_troca + timedelta(days=dur_dias)
     st.caption(
@@ -1422,7 +1427,7 @@ def _conteudo_dialog_troca_item(
                 "status_impressao": "PENDENTE",
                 "modelo_recibo": modelo_escolhido,
             }
-            if eh_uniforme:
+            if eh_uniforme_cat:
                 payload_troca["uniforme_id"] = item_dict.get("id")
             else:
                 payload_troca["epi_id"] = item_dict.get("id")
@@ -2073,7 +2078,7 @@ def render_relatorio_colaborador() -> None:
     with tab2:
         st.subheader("🧾 Recibos por Conjunto de Ações")
         st.caption(
-            "Cada conjunto agrupa entregas de **EPIs** e **Uniformes** realizadas no mesmo lote/data para o colaborador. "
+            "Agrupado por conjunto de ações (lote/data) para **EPIs** e **Uniformes**. "
             "Exames e treinamentos não geram recibo."
         )
 
@@ -2113,9 +2118,20 @@ def render_relatorio_colaborador() -> None:
                     for idx_i, it in enumerate(itens_g):
                         t_raw = it.get("_troca_raw") or {}
                         t_id = str(t_raw.get("id") or f"{idx_g}_{idx_i}").strip()
-                        eh_uni = it.get("Categoria") == "UNIFORMES"
+                        mod_class = it.get("_modelo_classificado") or _classificacao_banco(
+                            it.get("_item_dict") or {},
+                            t_raw,
+                            eh_uniforme_item=(it.get("Categoria") == "UNIFORMES"),
+                        )
                         st_imp = _obter_status_impressao(t_raw)
                         bol_item = "🟢" if st_imp == "IMPRESSO" else "🔴"
+
+                        if mod_class == "CAMARA_FRIA":
+                            rotulo_mod = "Câmara Fria"
+                        elif mod_class == "PADRAO":
+                            rotulo_mod = "Ficha de EPI Normal"
+                        else:
+                            rotulo_mod = "Uniforme"
 
                         c_chk, c_desc, c_mod, c_st = st.columns([0.55, 2.75, 1.9, 1.1])
                         marcado = c_chk.checkbox(
@@ -2128,99 +2144,83 @@ def render_relatorio_colaborador() -> None:
                             f"**{it.get('Item')}** ({it.get('Categoria')})  \n"
                             f"{it.get('Detalhes')}"
                         )
+                        c_mod.markdown(f"**Modelo:**  \n{rotulo_mod}")
 
-                        if eh_uni:
-                            c_mod.markdown("**Modelo:**  \nRecibo Simples (Uniforme)")
-                            if marcado:
+                        if marcado:
+                            if mod_class == "CAMARA_FRIA":
+                                epis_marcados_frio.append(it)
+                            elif mod_class == "PADRAO":
+                                epis_marcados_padrao.append(it)
+                            else:
                                 uniformes_marcados.append(it)
-                                trocas_selecionadas.append(t_raw)
-                        else:
-                            mod_inicial = _modelo_epi_explicito(it.get("_item_dict") or {}, t_raw)
-                            mod_epi = c_mod.selectbox(
-                                "Modelo EPI",
-                                options=["PADRAO", "CAMARA_FRIA"],
-                                index=1 if mod_inicial == "CAMARA_FRIA" else 0,
-                                format_func=lambda m: "Câmara Fria (Agente Físico: Frio)" if m == "CAMARA_FRIA" else "Ficha de EPI Normal",
-                                key=f"sel_mod_rec_{colab_sel_id}_{grupo['chave']}_{t_id}_{idx_i}",
-                            )
-                            if marcado:
-                                if mod_epi == "CAMARA_FRIA":
-                                    epis_marcados_frio.append(it)
-                                else:
-                                    epis_marcados_padrao.append(it)
-                                trocas_selecionadas.append(t_raw)
+                            trocas_selecionadas.append(t_raw)
 
                         c_st.markdown(f"**Recibo:**  \n{bol_item} {st_imp}")
 
                     st.markdown("---")
                     dt_grupo = grupo.get("data_ref") or date.today()
-                    a_col1, a_col2, a_col3, a_col4 = st.columns([1.4, 1.4, 1.4, 1.4])
+                    acoes_pdf: list[tuple[str, bytes, str, str]] = []
 
                     if epis_marcados_padrao:
-                        pdf_padrao = _gerar_pdf_recibo_entrega_bytes(
-                            categoria="EPI",
-                            modelo_epi="PADRAO",
-                            resumo_colab=resumo_colab,
-                            item_nome=epis_marcados_padrao[0].get("Item", "EPI"),
-                            quantidade=int(epis_marcados_padrao[0].get("_qtd") or 1),
-                            data_entrega=dt_grupo,
-                            ca_epi=str(epis_marcados_padrao[0].get("_ca") or "—"),
-                            lista_itens_multiplos=epis_marcados_padrao,
-                        )
-                        if a_col1.download_button(
-                            label=f"📄 EPI Normal ({len(epis_marcados_padrao)})",
-                            data=pdf_padrao,
-                            file_name=f"recibo_epi_normal_{dt_grupo.strftime('%Y%m%d')}.pdf",
-                            mime="application/pdf",
-                            key=f"dl_epi_norm_{colab_sel_id}_{grupo['chave']}_{idx_g}",
-                            use_container_width=True,
-                        ):
-                            for tr_s in trocas_selecionadas:
-                                _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
-                            _limpar_cache()
-                            st.rerun()
+                        acoes_pdf.append((
+                            f"📄 EPI Normal ({len(epis_marcados_padrao)})",
+                            _gerar_pdf_recibo_entrega_bytes(
+                                categoria="EPI",
+                                modelo_epi="PADRAO",
+                                resumo_colab=resumo_colab,
+                                item_nome=epis_marcados_padrao[0].get("Item", "EPI"),
+                                quantidade=int(epis_marcados_padrao[0].get("_qtd") or 1),
+                                data_entrega=dt_grupo,
+                                ca_epi=str(epis_marcados_padrao[0].get("_ca") or "—"),
+                                lista_itens_multiplos=epis_marcados_padrao,
+                            ),
+                            f"recibo_epi_normal_{dt_grupo.strftime('%Y%m%d')}.pdf",
+                            f"dl_epi_norm_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                        ))
 
                     if epis_marcados_frio:
-                        pdf_frio = _gerar_pdf_recibo_entrega_bytes(
-                            categoria="EPI",
-                            modelo_epi="CAMARA_FRIA",
-                            resumo_colab=resumo_colab,
-                            item_nome=epis_marcados_frio[0].get("Item", "EPI"),
-                            quantidade=int(epis_marcados_frio[0].get("_qtd") or 1),
-                            data_entrega=dt_grupo,
-                            ca_epi=str(epis_marcados_frio[0].get("_ca") or "—"),
-                            lista_itens_multiplos=epis_marcados_frio,
-                        )
-                        if a_col2.download_button(
-                            label=f"❄️ Câmara Fria ({len(epis_marcados_frio)})",
-                            data=pdf_frio,
-                            file_name=f"recibo_camara_fria_{dt_grupo.strftime('%Y%m%d')}.pdf",
-                            mime="application/pdf",
-                            key=f"dl_epi_frio_{colab_sel_id}_{grupo['chave']}_{idx_g}",
-                            use_container_width=True,
-                        ):
-                            for tr_s in trocas_selecionadas:
-                                _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
-                            _limpar_cache()
-                            st.rerun()
+                        acoes_pdf.append((
+                            f"❄️ Câmara Fria ({len(epis_marcados_frio)})",
+                            _gerar_pdf_recibo_entrega_bytes(
+                                categoria="EPI",
+                                modelo_epi="CAMARA_FRIA",
+                                resumo_colab=resumo_colab,
+                                item_nome=epis_marcados_frio[0].get("Item", "EPI"),
+                                quantidade=int(epis_marcados_frio[0].get("_qtd") or 1),
+                                data_entrega=dt_grupo,
+                                ca_epi=str(epis_marcados_frio[0].get("_ca") or "—"),
+                                lista_itens_multiplos=epis_marcados_frio,
+                            ),
+                            f"recibo_camara_fria_{dt_grupo.strftime('%Y%m%d')}.pdf",
+                            f"dl_epi_frio_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                        ))
 
                     if uniformes_marcados:
-                        pdf_uni = _gerar_pdf_recibo_entrega_bytes(
-                            categoria="UNIFORME",
-                            modelo_epi="UNIFORME",
-                            resumo_colab=resumo_colab,
-                            item_nome=uniformes_marcados[0].get("Item", "UNIFORME"),
-                            quantidade=int(uniformes_marcados[0].get("_qtd") or 1),
-                            data_entrega=dt_grupo,
-                            sku_item=str(uniformes_marcados[0].get("_sku") or "—"),
-                            lista_itens_multiplos=uniformes_marcados,
-                        )
-                        if a_col3.download_button(
-                            label=f"👕 Uniforme ({len(uniformes_marcados)})",
-                            data=pdf_uni,
-                            file_name=f"recibo_uniforme_{dt_grupo.strftime('%Y%m%d')}.pdf",
+                        acoes_pdf.append((
+                            f"👕 Uniforme ({len(uniformes_marcados)})",
+                            _gerar_pdf_recibo_entrega_bytes(
+                                categoria="UNIFORME",
+                                modelo_epi="UNIFORME",
+                                resumo_colab=resumo_colab,
+                                item_nome=uniformes_marcados[0].get("Item", "UNIFORME"),
+                                quantidade=int(uniformes_marcados[0].get("_qtd") or 1),
+                                data_entrega=dt_grupo,
+                                sku_item=str(uniformes_marcados[0].get("_sku") or "—"),
+                                lista_itens_multiplos=uniformes_marcados,
+                            ),
+                            f"recibo_uniforme_{dt_grupo.strftime('%Y%m%d')}.pdf",
+                            f"dl_uni_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                        ))
+
+                    total_cols = max(1, len(acoes_pdf) + 1)
+                    cols_acao = st.columns(total_cols)
+                    for idx_a, (rot_btn, pdf_b, arq_n, k_btn) in enumerate(acoes_pdf):
+                        if cols_acao[idx_a].download_button(
+                            label=rot_btn,
+                            data=pdf_b,
+                            file_name=arq_n,
                             mime="application/pdf",
-                            key=f"dl_uni_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            key=k_btn,
                             use_container_width=True,
                         ):
                             for tr_s in trocas_selecionadas:
@@ -2228,8 +2228,9 @@ def render_relatorio_colaborador() -> None:
                             _limpar_cache()
                             st.rerun()
 
+                    idx_st_btn = len(acoes_pdf)
                     if not todos_impressos:
-                        if a_col4.button(
+                        if cols_acao[idx_st_btn].button(
                             "🟢 Marcar Impresso",
                             key=f"btn_imp_grupo_{colab_sel_id}_{grupo['chave']}_{idx_g}",
                             use_container_width=True,
@@ -2240,7 +2241,7 @@ def render_relatorio_colaborador() -> None:
                             _limpar_cache()
                             st.rerun()
                     else:
-                        if a_col4.button(
+                        if cols_acao[idx_st_btn].button(
                             "🔴 Marcar Pendente",
                             key=f"btn_pend_grupo_{colab_sel_id}_{grupo['chave']}_{idx_g}",
                             use_container_width=True,
