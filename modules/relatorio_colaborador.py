@@ -542,6 +542,21 @@ def _marcar_status_impressao(supabase, troca: dict, novo_status: str) -> None:
             pass
 
 
+def _resumo_status_conjunto(itens_grupo: list[dict]) -> tuple[str, str, str]:
+    """Retorna (emoji_bolinha, rotulo_status, estado_chave: 'IMPRESSO' | 'PARCIAL' | 'PENDENTE')."""
+    if not itens_grupo:
+        return "🔴", "PENDENTE", "PENDENTE"
+    qtd_impressos = sum(
+        1 for it in itens_grupo
+        if _obter_status_impressao(it.get("_troca_raw") or {}) == "IMPRESSO"
+    )
+    if qtd_impressos == 0:
+        return "🔴", "PENDENTE", "PENDENTE"
+    if qtd_impressos < len(itens_grupo):
+        return "🟠", "PARCIAL", "PARCIAL"
+    return "🟢", "IMPRESSO", "IMPRESSO"
+
+
 def _chave_conjunto_recibo(troca: dict, colab_id: str, dt_entrega: date | None) -> str:
     lote_id = str(
         troca.get("conjunto_id")
@@ -2085,24 +2100,21 @@ def render_relatorio_colaborador() -> None:
         if conjuntos_recibos:
             filtro_status_rec = st.radio(
                 "Status de impressão",
-                options=["TODOS", "🔴 PENDENTES", "🟢 IMPRESSOS"],
+                options=["TODOS", "🔴 PENDENTES", "🟠 PARCIAIS", "🟢 IMPRESSOS"],
                 horizontal=True,
                 key=f"filtro_status_rec_{colab_sel_id}",
             )
 
             for idx_g, grupo in enumerate(conjuntos_recibos):
                 itens_g = grupo["itens"]
-                todos_impressos = all(
-                    _obter_status_impressao(it.get("_troca_raw") or {}) == "IMPRESSO"
-                    for it in itens_g
-                )
-                if filtro_status_rec == "🔴 PENDENTES" and todos_impressos:
-                    continue
-                if filtro_status_rec == "🟢 IMPRESSOS" and not todos_impressos:
-                    continue
+                bol_grupo, rot_grupo, estado_grupo = _resumo_status_conjunto(itens_g)
 
-                bol_grupo = "🟢" if todos_impressos else "🔴"
-                rot_grupo = "IMPRESSO" if todos_impressos else "PENDENTE"
+                if filtro_status_rec == "🔴 PENDENTES" and estado_grupo != "PENDENTE":
+                    continue
+                if filtro_status_rec == "🟠 PARCIAIS" and estado_grupo != "PARCIAL":
+                    continue
+                if filtro_status_rec == "🟢 IMPRESSOS" and estado_grupo != "IMPRESSO":
+                    continue
 
                 with st.container(border=True):
                     h_col1, h_col2, h_col3 = st.columns([3.0, 1.5, 1.5])
@@ -2159,7 +2171,7 @@ def render_relatorio_colaborador() -> None:
 
                     st.markdown("---")
                     dt_grupo = grupo.get("data_ref") or date.today()
-                    acoes_pdf: list[tuple[str, bytes, str, str]] = []
+                    acoes_pdf: list[tuple[str, bytes, str, str, list[dict]]] = []
 
                     if epis_marcados_padrao:
                         acoes_pdf.append((
@@ -2176,6 +2188,7 @@ def render_relatorio_colaborador() -> None:
                             ),
                             f"recibo_epi_normal_{dt_grupo.strftime('%Y%m%d')}.pdf",
                             f"dl_epi_norm_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            epis_marcados_padrao,
                         ))
 
                     if epis_marcados_frio:
@@ -2193,6 +2206,7 @@ def render_relatorio_colaborador() -> None:
                             ),
                             f"recibo_camara_fria_{dt_grupo.strftime('%Y%m%d')}.pdf",
                             f"dl_epi_frio_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            epis_marcados_frio,
                         ))
 
                     if uniformes_marcados:
@@ -2210,46 +2224,70 @@ def render_relatorio_colaborador() -> None:
                             ),
                             f"recibo_uniforme_{dt_grupo.strftime('%Y%m%d')}.pdf",
                             f"dl_uni_{colab_sel_id}_{grupo['chave']}_{idx_g}",
+                            uniformes_marcados,
                         ))
+
+                    def _confirmar_tipo_recibo(itens_do_tipo: list[dict], rotulo_tipo: str, pdf_b: bytes, arq_n: str) -> None:
+                        for idx_t, it_t in enumerate(itens_do_tipo):
+                            tr_t = it_t.get("_troca_raw") or {}
+                            _marcar_status_impressao(supabase, tr_t, "IMPRESSO")
+                            t_id_t = str(tr_t.get("id") or f"{idx_g}_{idx_t}").strip()
+                            st.session_state[f"chk_rec_{colab_sel_id}_{grupo['chave']}_{t_id_t}_{idx_t}"] = False
+                        st.session_state["ultimo_recibo_gerado"] = {
+                            "troca_id": None,
+                            "troca_raw": None,
+                            "pdf_bytes": pdf_b,
+                            "nome_arquivo": arq_n,
+                            "titulo": f"Recibo Gerado — {rotulo_tipo} ({len(itens_do_tipo)} item(ns))",
+                        }
+                        _limpar_cache()
 
                     total_cols = max(1, len(acoes_pdf) + 1)
                     cols_acao = st.columns(total_cols)
-                    for idx_a, (rot_btn, pdf_b, arq_n, k_btn) in enumerate(acoes_pdf):
-                        if cols_acao[idx_a].download_button(
+                    for idx_a, (rot_btn, pdf_b, arq_n, k_btn, itens_tipo) in enumerate(acoes_pdf):
+                        cols_acao[idx_a].download_button(
                             label=rot_btn,
                             data=pdf_b,
                             file_name=arq_n,
                             mime="application/pdf",
                             key=k_btn,
                             use_container_width=True,
-                        ):
-                            for tr_s in trocas_selecionadas:
-                                _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
-                            _limpar_cache()
-                            st.rerun()
+                            on_click=_confirmar_tipo_recibo,
+                            args=(itens_tipo, rot_btn, pdf_b, arq_n),
+                        )
+
+                    def _marcar_selecionados_impressos(trocas_sel: list[dict]) -> None:
+                        for idx_s, tr_s in enumerate(trocas_sel):
+                            _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
+                            t_id_s = str(tr_s.get("id") or f"{idx_g}_{idx_s}").strip()
+                            st.session_state[f"chk_rec_{colab_sel_id}_{grupo['chave']}_{t_id_s}_{idx_s}"] = False
+                        _limpar_cache()
+
+                    def _marcar_todos_pendentes(itens_todos: list[dict]) -> None:
+                        for idx_p, it_p in enumerate(itens_todos):
+                            tr_p = it_p.get("_troca_raw") or {}
+                            _marcar_status_impressao(supabase, tr_p, "PENDENTE")
+                            t_id_p = str(tr_p.get("id") or f"{idx_g}_{idx_p}").strip()
+                            st.session_state[f"chk_rec_{colab_sel_id}_{grupo['chave']}_{t_id_p}_{idx_p}"] = True
+                        _limpar_cache()
 
                     idx_st_btn = len(acoes_pdf)
-                    if not todos_impressos:
-                        if cols_acao[idx_st_btn].button(
+                    if estado_grupo != "IMPRESSO":
+                        cols_acao[idx_st_btn].button(
                             "🟢 Marcar Impresso",
                             key=f"btn_imp_grupo_{colab_sel_id}_{grupo['chave']}_{idx_g}",
                             use_container_width=True,
-                        ):
-                            alvos = trocas_selecionadas or [it.get("_troca_raw") or {} for it in itens_g]
-                            for tr_s in alvos:
-                                _marcar_status_impressao(supabase, tr_s, "IMPRESSO")
-                            _limpar_cache()
-                            st.rerun()
+                            on_click=_marcar_selecionados_impressos,
+                            args=(trocas_selecionadas,),
+                        )
                     else:
-                        if cols_acao[idx_st_btn].button(
+                        cols_acao[idx_st_btn].button(
                             "🔴 Marcar Pendente",
                             key=f"btn_pend_grupo_{colab_sel_id}_{grupo['chave']}_{idx_g}",
                             use_container_width=True,
-                        ):
-                            for it in itens_g:
-                                _marcar_status_impressao(supabase, it.get("_troca_raw") or {}, "PENDENTE")
-                            _limpar_cache()
-                            st.rerun()
+                            on_click=_marcar_todos_pendentes,
+                            args=(itens_g,),
+                        )
         else:
             st.info("NENHUMA ENTREGA DE EPI OU UNIFORME REGISTRADA PARA GERAÇÃO DE RECIBO.")
 
