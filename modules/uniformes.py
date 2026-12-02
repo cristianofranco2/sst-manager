@@ -107,11 +107,12 @@ def render_uniformes() -> None:
                     if u.get("durabilidade_dias") is not None
                     else u.get("durabilidade")
                 )
+                tipo_val = str(u.get("tipo_item") or u.get("modelo_recibo") or "UNIFORME").strip().upper()
                 linhas.append({
                     "Código SKU": str(u.get("codigo_sku") or u.get("sku") or "—").strip().upper(),
                     "Descrição": str(u.get("descricao") or u.get("nome") or "—").strip().upper(),
                     "Tamanho": str(u.get("tamanho") or "—").strip().upper(),
-                    "Tipo / Finalidade": "UNIFORME",
+                    "Tipo / Finalidade": tipo_val or "UNIFORME",
                     "Durabilidade (dias)": int(dur_val) if dur_val is not None else 180,
                     "Categoria": str(u.get("categoria") or "UNIFORME").strip().upper(),
                     "Estoque Mínimo": int(u.get("estoque_minimo") or 0),
@@ -190,7 +191,7 @@ def render_uniformes() -> None:
                             supabase,
                             "uniformes",
                             payload_uni,
-                            protegidas={"codigo_sku", "descricao"},
+                            protegidas={"codigo_sku", "descricao", "tipo_item"},
                         )
 
                         uni_id = None
