@@ -1724,18 +1724,9 @@ def render_relatorio_colaborador() -> None:
 
     with tab1:
         if qtd_pend_parciais > 0:
-            with st.container(border=True):
-                av_col1, av_col2 = st.columns([3.8, 1.4])
-                av_col1.warning(
-                    f"Existem **{qtd_pend_parciais}** conjunto(s) de recibos **pendentes ou parciais** de impressão para este colaborador."
-                )
-                if av_col2.button(
-                    "🧾 Ir para Recibos",
-                    key=f"btn_ir_recibos_{colab_sel_id}",
-                    use_container_width=True,
-                ):
-                    st.session_state[f"filtro_status_rec_{colab_sel_id}"] = "TODOS"
-                    st.info("Abra a aba **🧾 Recibos** acima para emitir os recibos pendentes ou parciais.")
+            st.warning(
+                f"Existem **{qtd_pend_parciais}** conjunto(s) de recibos **pendentes ou parciais** de impressão para este colaborador."
+            )
 
         st.subheader("🥽 EPIs")
         epis_req = _resolver_itens_catalogo(
