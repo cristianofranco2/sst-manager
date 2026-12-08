@@ -167,7 +167,7 @@ def _lote_pertence_ao_item(lote: dict, categoria_item: str, item_id: str) -> boo
     eid = str(lote.get("epi_id") or "").strip()
     uid = str(lote.get("uniforme_id") or "").strip()
 
-    if cat == "uniforme":
+    if cat in ("uniforme", "uniformes"):
         return uid == alvo_id
 
     return eid == alvo_id and not uid and tipo_l not in ("uniforme", "uniformes")
@@ -185,7 +185,7 @@ def _consumir_inventario_item(
     supabase, inventario: list[dict], categoria_item: str, item_id, qtd_consumir: int
 ) -> tuple[bool, str, int | None]:
     id_alvo = str(item_id or "").strip()
-    rotulo_cat = "UNIFORME" if _normalizar(categoria_item) == "uniforme" else "EPI"
+    rotulo_cat = "UNIFORME" if _normalizar(categoria_item) in ("uniforme", "uniformes") else "EPI"
     if not id_alvo:
         return False, f"{rotulo_cat} SEM ID VÁLIDO NO CATÁLOGO.", None
 
@@ -490,7 +490,6 @@ def _formatar_periodo_meses(val) -> str:
 
 
 def _classificacao_banco(item_dict: dict, troca_dict: dict | None = None, eh_uniforme_item: bool = False) -> str:
-    """Retorna 'PADRAO', 'CAMARA_FRIA' ou 'UNIFORME'. Tudo que não for Uso Geral ou Câmara Fria é UNIFORME."""
     if eh_uniforme_item:
         return "UNIFORME"
 
@@ -543,7 +542,6 @@ def _marcar_status_impressao(supabase, troca: dict, novo_status: str) -> None:
 
 
 def _resumo_status_conjunto(itens_grupo: list[dict]) -> tuple[str, str, str]:
-    """Retorna (emoji_bolinha, rotulo_status, estado_chave: 'IMPRESSO' | 'PARCIAL' | 'PENDENTE')."""
     if not itens_grupo:
         return "🔴", "PENDENTE", "PENDENTE"
     qtd_impressos = sum(
@@ -604,8 +602,13 @@ def _montar_historico_colaborador(
             sku_u = str(u_obj.get("codigo_sku") or u_obj.get("sku") or "—").strip().upper()
             rotulo_item = f"{nome_u} ({tam_u})" if tam_u else nome_u
             dur_dias = _durabilidade_dias_item(u_obj)
-            dt_venc_u = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else None
-            bol_u, rot_u = _indicador_vencimento(dt_venc_u)
+            
+            # Vencimento recalculado rigorosamente a partir da nova entrega
+            dt_venc_calc = _parse_data(t.get("data_vencimento"))
+            if dt_venc_calc is None and dt_entrega:
+                dt_venc_calc = dt_entrega + timedelta(days=dur_dias)
+
+            bol_u, rot_u = _indicador_vencimento(dt_venc_calc)
             det_u = f"QTD: {qtd_val} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
             itens.append({
                 "Colaborador": nome_colab,
@@ -615,7 +618,7 @@ def _montar_historico_colaborador(
                 "Data": _formatar_data_br(dt_entrega),
                 "_dt_ordem": dt_entrega or date.min,
                 "_dt_entrega": dt_entrega,
-                "Vencimento": _formatar_data_br(dt_venc_u),
+                "Vencimento": _formatar_data_br(dt_venc_calc),
                 "Status": f"{bol_u} {rot_u}",
                 "Recibo": f"{'🟢 IMPRESSO' if status_imp == 'IMPRESSO' else '🔴 PENDENTE'}",
                 "_status_impressao": status_imp,
@@ -635,8 +638,12 @@ def _montar_historico_colaborador(
             ca_e = str(ep.get("numero_ca") or ep.get("ca") or ep.get("codigo_ca") or "—").strip().upper()
             sku_e = str(ep.get("codigo_sku") or ep.get("sku") or "—").strip().upper()
             dur_dias = _durabilidade_dias_item(ep)
-            dt_venc_epi = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else None
-            bol_epi, rot_epi = _indicador_vencimento(dt_venc_epi)
+            
+            dt_venc_calc = _parse_data(t.get("data_vencimento"))
+            if dt_venc_calc is None and dt_entrega:
+                dt_venc_calc = dt_entrega + timedelta(days=dur_dias)
+
+            bol_epi, rot_epi = _indicador_vencimento(dt_venc_calc)
             det_t = f"QTD: {qtd_val} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
             mod_class = _classificacao_banco(ep, t, eh_uniforme_item=False)
             cat_exib = "UNIFORMES" if mod_class == "UNIFORME" else "EPIS"
@@ -649,7 +656,7 @@ def _montar_historico_colaborador(
                 "Data": _formatar_data_br(dt_entrega),
                 "_dt_ordem": dt_entrega or date.min,
                 "_dt_entrega": dt_entrega,
-                "Vencimento": _formatar_data_br(dt_venc_epi),
+                "Vencimento": _formatar_data_br(dt_venc_calc),
                 "Status": f"{bol_epi} {rot_epi}",
                 "Recibo": f"{'🟢 IMPRESSO' if status_imp == 'IMPRESSO' else '🔴 PENDENTE'}",
                 "_status_impressao": status_imp,
@@ -930,6 +937,42 @@ def _desenhar_cabecalho_logo(
     return y_line - 14.0
 
 
+def _desenhar_paragrafo_justificado(
+    cmds: list[str],
+    texto: str,
+    margin_x: float,
+    y_start: float,
+    usable_w: float,
+    font_name: str = "/F1",
+    font_size: float = 7.5,
+    line_height: float = 9.5,
+    max_chars_linha: int = 98,
+) -> float:
+    """Renderiza parágrafos com alinhamento justificado nas linhas intermediárias."""
+    linhas = _quebrar_linhas(texto, max_chars_linha)
+    y_curr = y_start
+    num_linhas = len(linhas)
+
+    for i, linha in enumerate(linhas):
+        linha_limpa = linha.strip()
+        palavras = linha_limpa.split()
+        eh_ultima_linha = (i == num_linhas - 1)
+
+        if len(palavras) <= 1 or eh_ultima_linha:
+            cmds.append(f"BT {font_name} {font_size} Tf {margin_x:.1f} {y_curr:.1f} Td ({_escapar_pdf(linha_limpa)}) Tj ET")
+        else:
+            comp_palavras = sum(len(p) * (font_size * 0.48) for p in palavras)
+            espaco_total_sobra = usable_w - comp_palavras
+            num_espacos = len(palavras) - 1
+            word_spacing = espaco_total_sobra / num_espacos if num_espacos > 0 else 0.0
+
+            cmds.append(f"BT {font_name} {font_size} Tf {word_spacing:.2f} Tw {margin_x:.1f} {y_curr:.1f} Td ({_escapar_pdf(linha_limpa)}) Tj 0 Tw ET")
+
+        y_curr -= line_height
+
+    return y_curr
+
+
 def _gerar_pdf_recibo_entrega_bytes(
     categoria: str,
     modelo_epi: str,
@@ -957,7 +1000,7 @@ def _gerar_pdf_recibo_entrega_bytes(
         logo_draw_h = ih * prop
 
     mod_norm = _normalizar(modelo_epi)
-    eh_uniforme = (_normalizar(categoria) == "uniforme") or (mod_norm == "uniforme")
+    eh_uniforme = (_normalizar(categoria) in ("uniforme", "uniformes")) or (mod_norm == "uniforme")
     eh_camara_fria = (not eh_uniforme) and (mod_norm == "camara_fria")
 
     if eh_uniforme:
@@ -1009,9 +1052,7 @@ def _gerar_pdf_recibo_entrega_bytes(
             "CLT e sumula n. 80 do TST."
         )
         cmds.append("0.15 0.19 0.25 rg")
-        for linha in _quebrar_linhas(termo_padrao, 98):
-            cmds.append(f"BT /F1 7.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
-            y -= 9.5
+        y = _desenhar_paragrafo_justificado(cmds, termo_padrao, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.5)
         y -= 5.0
 
         cmds.append("0.11 0.15 0.21 rg")
@@ -1033,9 +1074,7 @@ def _gerar_pdf_recibo_entrega_bytes(
         ]
         cmds.append("0.15 0.19 0.25 rg")
         for al in alineas:
-            for linha in _quebrar_linhas(al, 96):
-                cmds.append(f"BT /F1 7.5 Tf {margin_x + 4:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
-                y -= 9.2
+            y = _desenhar_paragrafo_justificado(cmds, al, margin_x + 4.0, y, usable_w - 4.0, font_name="/F1", font_size=7.5, line_height=9.2)
 
         if eh_camara_fria:
             y -= 3.0
@@ -1050,9 +1089,7 @@ def _gerar_pdf_recibo_entrega_bytes(
                 "manutencao periodica, quando aplicaveis, conforme as orientacoes do fabricante e os "
                 "procedimentos internos."
             )
-            for linha in _quebrar_linhas(texto_frio, 98):
-                cmds.append(f"BT /F1 7.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
-                y -= 9.2
+            y = _desenhar_paragrafo_justificado(cmds, texto_frio, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.2)
     else:
         termo_uni = (
             "Declaro sob minha inteira responsabilidade a guarda e conservacao dos uniformes "
@@ -1066,11 +1103,9 @@ def _gerar_pdf_recibo_entrega_bytes(
             "fornecidas pela Empresa, bem como cumprir as normas internas da organizacao."
         )
         cmds.append("0.15 0.19 0.25 rg")
-        for linha in _quebrar_linhas(termo_uni, 98):
-            cmds.append(f"BT /F1 7.5 Tf {margin_x:.1f} {y:.1f} Td ({_escapar_pdf(linha)}) Tj ET")
-            y -= 9.5
+        y = _desenhar_paragrafo_justificado(cmds, termo_uni, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.5)
 
-    y -= 8.0
+    y -= 10.0
     dt_ref = data_entrega or date.today()
     mes_nome = MESES_PT.get(dt_ref.month, "")
     cmds.append("0.11 0.15 0.21 rg")
@@ -1078,11 +1113,7 @@ def _gerar_pdf_recibo_entrega_bytes(
         f"BT /F1 8.5 Tf {margin_x:.1f} {y:.1f} Td "
         f"({_escapar_pdf(f'Indaiatuba, {dt_ref.day:02d} de {mes_nome} de {dt_ref.year}')}) Tj ET"
     )
-    y -= 24.0
-    cmds.append("0.25 0.28 0.32 RG 0.7 w")
-    cmds.append(f"{margin_x:.1f} {y:.1f} m {margin_x + 250.0:.1f} {y:.1f} l S")
-    cmds.append(f"BT /F1 8 Tf {margin_x + 95.0:.1f} {y - 11.0:.1f} Td ({_escapar_pdf('Assinatura')}) Tj ET")
-    y -= 28.0
+    y -= 16.0
 
     col_w = [82.0, 56.0, 219.0, 65.0, usable_w - 422.0]
     headers = (
@@ -1369,7 +1400,7 @@ def _conteudo_dialog_troca_item(
     fechar_cb,
 ) -> None:
     nome_colab = resumo_colab.get("colaborador", "-")
-    eh_uniforme_cat = _normalizar(categoria_item) == "uniforme"
+    eh_uniforme_cat = _normalizar(categoria_item) in ("uniforme", "uniformes")
     mod_classificado = _classificacao_banco(item_dict, None, eh_uniforme_item=eh_uniforme_cat)
     eh_uniforme = eh_uniforme_cat or (mod_classificado == "UNIFORME")
     rotulo_cat = "UNIFORME" if eh_uniforme else "EPI"
@@ -1380,7 +1411,6 @@ def _conteudo_dialog_troca_item(
     nome_exibicao = f"{nome_item_str} ({tam_str})" if (eh_uniforme and tam_str) else nome_item_str
 
     sku_str = str(item_dict.get("codigo_sku") or item_dict.get("sku") or "—").strip().upper()
-    ca_str = str(item_dict.get("numero_ca") or item_dict.get("ca") or item_dict.get("codigo_ca") or "—").strip().upper()
     id_alvo = str(item_dict.get("id") or "").strip()
     hoje_dt = date.today()
 
@@ -1591,12 +1621,6 @@ def render_relatorio_colaborador() -> None:
         else:
             st.success(msg.get("texto", ""))
 
-    col_f, col_btn = st.columns([5, 1])
-    with col_btn:
-        if st.button("🔄 Atualizar", key="btn_att_relatorio_colab", use_container_width=True):
-            _limpar_cache()
-            st.rerun()
-
     try:
         supabase = get_supabase()
     except Exception as e:
@@ -1642,6 +1666,109 @@ def render_relatorio_colaborador() -> None:
             "admissao": _formatar_data_br(c.get("data_admissao") or c.get("admissao") or c.get("created_at")),
         }
         rotulos.append((cid, f"{nome_c} ({matricula}) — {nome_func_c} [{status}]"))
+
+    modo_exibicao = st.radio(
+        "Modo de Visualização",
+        options=["Por Colaborador (Visão, Recibos e Histórico)", "Relatório por Período"],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="modo_vis_relatorio_colab",
+    )
+
+    if modo_exibicao == "Relatório por Período":
+        _, col_btn_p = st.columns([5, 1])
+        with col_btn_p:
+            if st.button("🔄 Atualizar", key="btn_att_relatorio_per_top", use_container_width=True):
+                _limpar_cache()
+                st.rerun()
+
+        st.subheader("📊 Relatório por Período")
+        f1, f2, f3, f4 = st.columns([1.4, 1.8, 1.3, 1.3])
+        with f1:
+            cat_sel = st.selectbox(
+                "Categoria",
+                options=["TODAS", "EPIS", "UNIFORMES", "EXAMES", "TREINAMENTOS"],
+                key="filtro_cat_periodo",
+            )
+        with f2:
+            opcoes_colab_per = ["TODOS"] + [cid for cid, _ in rotulos]
+            colab_per_sel = st.selectbox(
+                "Colaborador",
+                options=opcoes_colab_per,
+                format_func=lambda cid: "TODOS OS COLABORADORES" if cid == "TODOS" else mapa_nomes_colabs.get(cid, cid),
+                key="filtro_colab_periodo",
+            )
+        with f3:
+            dt_ini = st.date_input("Data Inicial", value=date.today().replace(day=1), format="DD/MM/YYYY", key="dt_ini_per")
+        with f4:
+            dt_fim = st.date_input("Data Final", value=date.today(), format="DD/MM/YYYY", key="dt_fim_per")
+
+        ignorar_data = st.checkbox(
+            "Listar todos os itens da categoria/colaborador (ignorar filtro de data)",
+            value=False,
+            key="chk_ignorar_data_per",
+        )
+
+        if not ignorar_data and dt_ini > dt_fim:
+            st.warning("A DATA INICIAL NÃO PODE SER MAIOR QUE A DATA FINAL.")
+        else:
+            base_periodo: list[dict] = []
+            alvos_colab = list(mapa_nomes_colabs.keys()) if colab_per_sel == "TODOS" else [colab_per_sel]
+            mapa_epis_local = {str(e.get("id") or "").strip(): e for e in epis if e.get("id") is not None}
+            mapa_uniformes_local = {str(u.get("id") or "").strip(): u for u in uniformes if u.get("id") is not None}
+            mapa_tipos_ex_local = {str(tx.get("id") or "").strip(): tx for tx in tipos_exames if tx.get("id") is not None}
+
+            for cid_alvo in alvos_colab:
+                info_c = mapa_info_colabs.get(cid_alvo, {})
+                base_periodo.extend(
+                    _montar_historico_colaborador(
+                        cid_alvo,
+                        mapa_nomes_colabs.get(cid_alvo, "COLABORADOR"),
+                        historico_trocas,
+                        exames_colab,
+                        treinamentos,
+                        mapa_epis_local,
+                        mapa_uniformes_local,
+                        mapa_tipos_ex_local,
+                        setor_colab=info_c.get("setor", "—"),
+                    )
+                )
+
+            filtrados_periodo = []
+            for h in base_periodo:
+                if cat_sel != "TODAS" and h.get("Categoria") != cat_sel:
+                    continue
+                if ignorar_data:
+                    filtrados_periodo.append(h)
+                    continue
+                dt_mov = _parse_data(h.get("Data"))
+                dt_venc = _parse_data(h.get("Vencimento"))
+                dentro_periodo = (dt_mov is not None and dt_ini <= dt_mov <= dt_fim) or (
+                    dt_venc is not None and dt_ini <= dt_venc <= dt_fim
+                )
+                if dentro_periodo:
+                    filtrados_periodo.append(h)
+
+            if filtrados_periodo:
+                cols_per = ["Colaborador", "Categoria", "Tipo", "Item", "Data", "Vencimento", "Status", "Recibo", "Detalhes"]
+                df_per = pd.DataFrame(filtrados_periodo)[[c for c in cols_per if c in filtrados_periodo[0]]]
+                st.dataframe(df_per, use_container_width=True, hide_index=True)
+                st.download_button(
+                    label="📥 Baixar Relatório por Período (CSV)",
+                    data=df_per.to_csv(index=False).encode("utf-8-sig"),
+                    file_name=f"relatorio_periodo_{dt_ini.strftime('%Y%m%d')}_{dt_fim.strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                    key="btn_dl_csv_periodo",
+                )
+            else:
+                st.info("NENHUM REGISTRO ENCONTRADO PARA OS FILTROS E PERÍODO SELECIONADOS.")
+        return
+
+    col_f, col_btn = st.columns([5, 1])
+    with col_btn:
+        if st.button("🔄 Atualizar", key="btn_att_relatorio_colab", use_container_width=True):
+            _limpar_cache()
+            st.rerun()
 
     with col_f:
         colab_sel_id = st.selectbox(
@@ -1715,11 +1842,10 @@ def render_relatorio_colaborador() -> None:
     ]
     qtd_pend_parciais = len(grupos_pend_parciais)
 
-    tab1, tab2, tab3, tab4 = st.tabs([
+    tab1, tab2, tab3 = st.tabs([
         "👤 Visão por Colaborador",
         "🧾 Recibos",
         "🕒 Histórico do Colaborador (PDF)",
-        "📊 Relatório por Período",
     ])
 
     with tab1:
@@ -1739,20 +1865,25 @@ def render_relatorio_colaborador() -> None:
                 dur_dias = _durabilidade_dias_item(e)
                 dur_str = f"{dur_dias} {'DIA' if dur_dias == 1 else 'DIAS'}"
 
+                # Seleção estrita da troca mais recente registrada para este EPI
                 trocas_deste_epi = []
                 for t in trocas_do_colab:
-                    if str(t.get("epi_id") or "").strip() == str(e.get("id") or "").strip():
+                    t_eid = str(t.get("epi_id") or "").strip()
+                    if t_eid == str(e.get("id") or "").strip():
                         dt_e = _parse_data(t.get("data_entrega") or t.get("data_troca") or t.get("created_at"))
                         if dt_e:
                             trocas_deste_epi.append((dt_e, t))
                 trocas_deste_epi.sort(key=lambda par: par[0], reverse=True)
 
                 if trocas_deste_epi:
-                    dt_entrega_ref, _ = trocas_deste_epi[0]
-                    dt_venc_epi = dt_entrega_ref + timedelta(days=dur_dias)
-                    bol_epi, rot_epi = _indicador_vencimento(dt_venc_epi)
+                    dt_entrega_ref, t_rec = trocas_deste_epi[0]
+                    dt_venc_calc = _parse_data(t_rec.get("data_vencimento"))
+                    if dt_venc_calc is None:
+                        dt_venc_calc = dt_entrega_ref + timedelta(days=dur_dias)
+
+                    bol_epi, rot_epi = _indicador_vencimento(dt_venc_calc)
                     texto_entrega_epi = _formatar_data_br(dt_entrega_ref)
-                    texto_venc_epi = f"{bol_epi} {_formatar_data_br(dt_venc_epi)}"
+                    texto_venc_epi = f"{bol_epi} {_formatar_data_br(dt_venc_calc)}"
                     texto_status_epi = f"{bol_epi} {rot_epi}"
                 else:
                     texto_entrega_epi = "—"
@@ -1802,6 +1933,7 @@ def render_relatorio_colaborador() -> None:
                 dur_dias_u = _durabilidade_dias_item(u)
                 dur_str_u = f"{dur_dias_u} {'DIA' if dur_dias_u == 1 else 'DIAS'}"
 
+                # Seleção estrita da troca mais recente registrada para este Uniforme
                 trocas_deste_u = []
                 for t in trocas_do_colab:
                     if _lote_pertence_ao_item(t, "UNIFORME", str(u.get("id") or "").strip()):
@@ -1811,11 +1943,14 @@ def render_relatorio_colaborador() -> None:
                 trocas_deste_u.sort(key=lambda par: par[0], reverse=True)
 
                 if trocas_deste_u:
-                    dt_entrega_ref_u, _ = trocas_deste_u[0]
-                    dt_venc_u = dt_entrega_ref_u + timedelta(days=dur_dias_u)
-                    bol_u, rot_u = _indicador_vencimento(dt_venc_u)
+                    dt_entrega_ref_u, t_rec_u = trocas_deste_u[0]
+                    dt_venc_calc_u = _parse_data(t_rec_u.get("data_vencimento"))
+                    if dt_venc_calc_u is None:
+                        dt_venc_calc_u = dt_entrega_ref_u + timedelta(days=dur_dias_u)
+
+                    bol_u, rot_u = _indicador_vencimento(dt_venc_calc_u)
                     texto_entrega_u = _formatar_data_br(dt_entrega_ref_u)
-                    texto_venc_u = f"{bol_u} {_formatar_data_br(dt_venc_u)}"
+                    texto_venc_u = f"{bol_u} {_formatar_data_br(dt_venc_calc_u)}"
                     texto_status_u = f"{bol_u} {rot_u}"
                 else:
                     texto_entrega_u = "—"
@@ -2276,69 +2411,6 @@ def render_relatorio_colaborador() -> None:
             )
         else:
             st.info("NENHUM HISTÓRICO DE TROCA DE EPI / UNIFORME, EXAME OU TREINAMENTO REGISTRADO PARA ESTE COLABORADOR.")
-
-    with tab4:
-        st.subheader("📊 Relatório por Período")
-        f1, f2, f3, f4 = st.columns([1.4, 1.8, 1.3, 1.3])
-        with f1:
-            cat_sel = st.selectbox(
-                "Categoria",
-                options=["TODAS", "EPIS", "UNIFORMES", "EXAMES", "TREINAMENTOS"],
-                key="filtro_cat_periodo",
-            )
-        with f2:
-            opcoes_colab_per = ["TODOS"] + [cid for cid, _ in rotulos]
-            colab_per_sel = st.selectbox(
-                "Colaborador",
-                options=opcoes_colab_per,
-                format_func=lambda cid: "TODOS OS COLABORADORES" if cid == "TODOS" else mapa_nomes_colabs.get(cid, cid),
-                index=opcoes_colab_per.index(colab_sel_id) if colab_sel_id in opcoes_colab_per else 0,
-                key="filtro_colab_periodo",
-            )
-        with f3:
-            dt_ini = st.date_input("Data Inicial", value=date.today().replace(day=1), format="DD/MM/YYYY", key="dt_ini_per")
-        with f4:
-            dt_fim = st.date_input("Data Final", value=date.today(), format="DD/MM/YYYY", key="dt_fim_per")
-
-        if dt_ini > dt_fim:
-            st.warning("A DATA INICIAL NÃO PODE SER MAIOR QUE A DATA FINAL.")
-        else:
-            base_periodo: list[dict] = []
-            alvos_colab = list(mapa_nomes_colabs.keys()) if colab_per_sel == "TODOS" else [colab_per_sel]
-            for cid_alvo in alvos_colab:
-                info_c = mapa_info_colabs.get(cid_alvo, {})
-                base_periodo.extend(
-                    _montar_historico_colaborador(
-                        cid_alvo,
-                        mapa_nomes_colabs.get(cid_alvo, "COLABORADOR"),
-                        historico_trocas,
-                        exames_colab,
-                        treinamentos,
-                        mapa_epis,
-                        mapa_uniformes,
-                        mapa_tipos_ex,
-                        setor_colab=info_c.get("setor", "—"),
-                    )
-                )
-
-            filtrados_periodo = []
-            for h in base_periodo:
-                if cat_sel != "TODAS" and h.get("Categoria") != cat_sel:
-                    continue
-                dt_mov = _parse_data(h.get("Data"))
-                dt_venc = _parse_data(h.get("Vencimento"))
-                dentro_periodo = (dt_mov is not None and dt_ini <= dt_mov <= dt_fim) or (
-                    dt_venc is not None and dt_ini <= dt_venc <= dt_fim
-                )
-                if dentro_periodo:
-                    filtrados_periodo.append(h)
-
-            if filtrados_periodo:
-                cols_per = ["Colaborador", "Categoria", "Tipo", "Item", "Data", "Vencimento", "Status", "Recibo", "Detalhes"]
-                df_per = pd.DataFrame(filtrados_periodo)[[c for c in cols_per if c in filtrados_periodo[0]]]
-                st.dataframe(df_per, use_container_width=True, hide_index=True)
-            else:
-                st.info("NENHUM REGISTRO ENCONTRADO PARA OS FILTROS E PERÍODO SELECIONADOS.")
 
 
 render_relatorios = render_relatorio_colaborador
