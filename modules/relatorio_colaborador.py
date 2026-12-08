@@ -43,6 +43,22 @@ MESES_PT = {
     12: "dezembro",
 }
 
+# Larguras relativas (em 1/1000 em) da fonte padrão Helvetica no PDF
+_HELVETICA_WIDTHS: dict[int, int] = {
+    32: 278, 33: 278, 34: 355, 35: 556, 36: 556, 37: 889, 38: 667, 39: 191,
+    40: 333, 41: 333, 42: 389, 43: 584, 44: 278, 45: 333, 46: 278, 47: 278,
+    48: 556, 49: 556, 50: 556, 51: 556, 52: 556, 53: 556, 54: 556, 55: 556,
+    56: 556, 57: 556, 58: 278, 59: 278, 60: 584, 61: 584, 62: 584, 63: 556,
+    64: 1015, 65: 667, 66: 667, 67: 722, 68: 722, 69: 667, 70: 611, 71: 778,
+    72: 722, 73: 278, 74: 500, 75: 667, 76: 556, 77: 833, 78: 722, 79: 778,
+    80: 667, 81: 778, 82: 722, 83: 667, 84: 611, 85: 722, 86: 667, 87: 944,
+    88: 667, 89: 667, 90: 611, 91: 278, 92: 278, 93: 278, 94: 469, 95: 556,
+    96: 222, 97: 556, 98: 556, 99: 500, 100: 556, 101: 556, 102: 278, 103: 556,
+    104: 556, 105: 222, 106: 222, 107: 500, 108: 222, 109: 833, 110: 556, 111: 556,
+    112: 556, 113: 556, 114: 333, 115: 500, 116: 278, 117: 556, 118: 500, 119: 722,
+    120: 500, 121: 500, 122: 500, 123: 334, 124: 260, 125: 334, 126: 584,
+}
+
 
 @st.cache_data(ttl=5, show_spinner=False)
 def _buscar_tabela(nome_tabela: str) -> list[dict]:
@@ -767,6 +783,66 @@ def _escapar_pdf(texto: str) -> str:
     return limpo.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
 
 
+def _largura_texto_pdf(texto: str, font_size: float) -> float:
+    """Calcula a largura real aproximada em pontos usando a métrica da fonte Helvetica."""
+    limpo = _texto_pdf_seguro(texto)
+    total_units = 0
+    for ch in limpo:
+        code = ord(ch)
+        total_units += _HELVETICA_WIDTHS.get(code, 556)
+    return (total_units / 1000.0) * font_size
+
+
+def _quebrar_linhas_por_largura(texto: str, usable_w: float, font_size: float) -> list[str]:
+    """Quebra o texto palavra por palavra respeitando estritamente a largura útil em pontos."""
+    palavras = _texto_pdf_seguro(texto).split()
+    if not palavras:
+        return [""]
+    espaco_w = _largura_texto_pdf(" ", font_size)
+    linhas: list[str] = []
+    atual_palavras: list[str] = []
+    atual_w = 0.0
+
+    for p in palavras:
+        pw = _largura_texto_pdf(p, font_size)
+        if pw > usable_w:
+            if atual_palavras:
+                linhas.append(" ".join(atual_palavras))
+                atual_palavras = []
+                atual_w = 0.0
+            pedaco = ""
+            for ch in p:
+                ch_w = _largura_texto_pdf(ch, font_size)
+                if _largura_texto_pdf(pedaco + ch, font_size) <= usable_w:
+                    pedaco += ch
+                else:
+                    if pedaco:
+                        linhas.append(pedaco)
+                    pedaco = ch if ch_w <= usable_w else ch
+            if pedaco:
+                atual_palavras = [pedaco]
+                atual_w = _largura_texto_pdf(pedaco, font_size)
+            continue
+
+        if not atual_palavras:
+            atual_palavras = [p]
+            atual_w = pw
+        else:
+            cand_w = atual_w + espaco_w + pw
+            if cand_w <= usable_w:
+                atual_palavras.append(p)
+                atual_w = cand_w
+            else:
+                linhas.append(" ".join(atual_palavras))
+                atual_palavras = [p]
+                atual_w = pw
+
+    if atual_palavras:
+        linhas.append(" ".join(atual_palavras))
+
+    return linhas or [""]
+
+
 def _quebrar_linhas(texto: str, max_chars: int) -> list[str]:
     palavras = _texto_pdf_seguro(texto).split()
     if not palavras:
@@ -935,7 +1011,7 @@ def _desenhar_cabecalho_logo(
     return y_line - 14.0
 
 
-def _desenhar_paragrafo_justificado(
+def _desenhar_paragrafo_alinhado(
     cmds: list[str],
     texto: str,
     margin_x: float,
@@ -944,32 +1020,33 @@ def _desenhar_paragrafo_justificado(
     font_name: str = "/F1",
     font_size: float = 7.5,
     line_height: float = 9.5,
-    max_chars_linha: int = 98,
 ) -> float:
-    """Renderiza parágrafos respeitando estritamente as margens sem estourar nem abrir espaços excessivos."""
-    linhas = _quebrar_linhas(texto, max_chars_linha)
+    """Alinha as laterais com precisão usando a largura real da fonte sem estourar margens."""
+    linhas = _quebrar_linhas_por_largura(texto, usable_w, font_size)
     y_curr = y_start
     num_linhas = len(linhas)
-    largura_media_char = font_size * 0.51
 
     for i, linha in enumerate(linhas):
         linha_limpa = linha.strip()
         palavras = linha_limpa.split()
         eh_ultima_linha = (i == num_linhas - 1)
-        largura_estimada = len(linha_limpa) * largura_media_char
+        largura_atual = _largura_texto_pdf(linha_limpa, font_size)
 
-        # Só aplica espaçamento entre palavras quando a linha está bem preenchida e não passa do limite
-        if (
-            len(palavras) > 1
-            and not eh_ultima_linha
-            and 0.78 * usable_w <= largura_estimada <= 0.985 * usable_w
-        ):
-            sobra = usable_w - largura_estimada
-            word_spacing = min(max(0.0, sobra / (len(palavras) - 1)), 1.6)
-            cmds.append(
-                f"BT {font_name} {font_size} Tf {word_spacing:.2f} Tw "
-                f"{margin_x:.1f} {y_curr:.1f} Td ({_escapar_pdf(linha_limpa)}) Tj 0 Tw ET"
-            )
+        # Distribui o espaço restante apenas quando a linha já preencheu >= 80% da largura
+        # e não exige espaçamento exagerado entre palavras
+        if len(palavras) > 1 and not eh_ultima_linha and largura_atual >= 0.80 * usable_w:
+            sobra = max(0.0, usable_w - largura_atual)
+            word_spacing = sobra / (len(palavras) - 1)
+            if word_spacing <= 2.2:
+                cmds.append(
+                    f"BT {font_name} {font_size} Tf {word_spacing:.2f} Tw "
+                    f"{margin_x:.1f} {y_curr:.1f} Td ({_escapar_pdf(linha_limpa)}) Tj 0 Tw ET"
+                )
+            else:
+                cmds.append(
+                    f"BT {font_name} {font_size} Tf {margin_x:.1f} {y_curr:.1f} Td "
+                    f"({_escapar_pdf(linha_limpa)}) Tj ET"
+                )
         else:
             cmds.append(
                 f"BT {font_name} {font_size} Tf {margin_x:.1f} {y_curr:.1f} Td "
@@ -1060,7 +1137,7 @@ def _gerar_pdf_recibo_entrega_bytes(
             "CLT e sumula n. 80 do TST."
         )
         cmds.append("0.15 0.19 0.25 rg")
-        y = _desenhar_paragrafo_justificado(cmds, termo_padrao, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.5)
+        y = _desenhar_paragrafo_alinhado(cmds, termo_padrao, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.5)
         y -= 5.0
 
         cmds.append("0.11 0.15 0.21 rg")
@@ -1082,7 +1159,7 @@ def _gerar_pdf_recibo_entrega_bytes(
         ]
         cmds.append("0.15 0.19 0.25 rg")
         for al in alineas:
-            y = _desenhar_paragrafo_justificado(cmds, al, margin_x + 4.0, y, usable_w - 4.0, font_name="/F1", font_size=7.5, line_height=9.2)
+            y = _desenhar_paragrafo_alinhado(cmds, al, margin_x + 4.0, y, usable_w - 4.0, font_name="/F1", font_size=7.5, line_height=9.2)
 
         if eh_camara_fria:
             y -= 3.0
@@ -1097,7 +1174,7 @@ def _gerar_pdf_recibo_entrega_bytes(
                 "manutencao periodica, quando aplicaveis, conforme as orientacoes do fabricante e os "
                 "procedimentos internos."
             )
-            y = _desenhar_paragrafo_justificado(cmds, texto_frio, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.2)
+            y = _desenhar_paragrafo_alinhado(cmds, texto_frio, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.2)
     else:
         termo_uni = (
             "Declaro sob minha inteira responsabilidade a guarda e conservacao dos uniformes "
@@ -1111,7 +1188,7 @@ def _gerar_pdf_recibo_entrega_bytes(
             "fornecidas pela Empresa, bem como cumprir as normas internas da organizacao."
         )
         cmds.append("0.15 0.19 0.25 rg")
-        y = _desenhar_paragrafo_justificado(cmds, termo_uni, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.5)
+        y = _desenhar_paragrafo_alinhado(cmds, termo_uni, margin_x, y, usable_w, font_name="/F1", font_size=7.5, line_height=9.5)
 
     y -= 10.0
     dt_ref = data_entrega or date.today()
