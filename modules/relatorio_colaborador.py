@@ -116,7 +116,7 @@ def _indicador_vencimento(data_venc_raw, hoje: date | None = None) -> tuple[str,
         return "🔴", f"VENCIDO ({abs(dias_restantes)} DIAS)"
     if dias_restantes <= 10:
         return "🟠", f"VENCE EM {dias_restantes} DIAS"
-    if dias_restantes <= 30:
+    if dias_restantes <= 20:
         return "🟡", f"VENCE EM {dias_restantes} DIAS"
     return "🟢", "EM DIA"
 
@@ -568,6 +568,11 @@ def _chave_conjunto_recibo(troca: dict, colab_id: str, dt_entrega: date | None) 
     return f"DATA::{colab_id}::{data_chave}"
 
 
+def _chave_ordem_registro(reg: dict, dt_ref: date | None) -> tuple[date, str]:
+    id_str = str(reg.get("id") or "").strip()
+    return (dt_ref or date.min, id_str)
+
+
 def _montar_historico_colaborador(
     colab_id: str,
     nome_colab: str,
@@ -602,12 +607,8 @@ def _montar_historico_colaborador(
             sku_u = str(u_obj.get("codigo_sku") or u_obj.get("sku") or "—").strip().upper()
             rotulo_item = f"{nome_u} ({tam_u})" if tam_u else nome_u
             dur_dias = _durabilidade_dias_item(u_obj)
-            
-            # Vencimento recalculado rigorosamente a partir da nova entrega
-            dt_venc_calc = _parse_data(t.get("data_vencimento"))
-            if dt_venc_calc is None and dt_entrega:
-                dt_venc_calc = dt_entrega + timedelta(days=dur_dias)
 
+            dt_venc_calc = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else _parse_data(t.get("data_vencimento"))
             bol_u, rot_u = _indicador_vencimento(dt_venc_calc)
             det_u = f"QTD: {qtd_val} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
             itens.append({
@@ -638,11 +639,8 @@ def _montar_historico_colaborador(
             ca_e = str(ep.get("numero_ca") or ep.get("ca") or ep.get("codigo_ca") or "—").strip().upper()
             sku_e = str(ep.get("codigo_sku") or ep.get("sku") or "—").strip().upper()
             dur_dias = _durabilidade_dias_item(ep)
-            
-            dt_venc_calc = _parse_data(t.get("data_vencimento"))
-            if dt_venc_calc is None and dt_entrega:
-                dt_venc_calc = dt_entrega + timedelta(days=dur_dias)
 
+            dt_venc_calc = (dt_entrega + timedelta(days=dur_dias)) if dt_entrega else _parse_data(t.get("data_vencimento"))
             bol_epi, rot_epi = _indicador_vencimento(dt_venc_calc)
             det_t = f"QTD: {qtd_val} | DUR.: {dur_dias} DIAS" + (f" — {obs_t}" if obs_t else "")
             mod_class = _classificacao_banco(ep, t, eh_uniforme_item=False)
@@ -948,25 +946,35 @@ def _desenhar_paragrafo_justificado(
     line_height: float = 9.5,
     max_chars_linha: int = 98,
 ) -> float:
-    """Renderiza parágrafos com alinhamento justificado nas linhas intermediárias."""
+    """Renderiza parágrafos respeitando estritamente as margens sem estourar nem abrir espaços excessivos."""
     linhas = _quebrar_linhas(texto, max_chars_linha)
     y_curr = y_start
     num_linhas = len(linhas)
+    largura_media_char = font_size * 0.51
 
     for i, linha in enumerate(linhas):
         linha_limpa = linha.strip()
         palavras = linha_limpa.split()
         eh_ultima_linha = (i == num_linhas - 1)
+        largura_estimada = len(linha_limpa) * largura_media_char
 
-        if len(palavras) <= 1 or eh_ultima_linha:
-            cmds.append(f"BT {font_name} {font_size} Tf {margin_x:.1f} {y_curr:.1f} Td ({_escapar_pdf(linha_limpa)}) Tj ET")
+        # Só aplica espaçamento entre palavras quando a linha está bem preenchida e não passa do limite
+        if (
+            len(palavras) > 1
+            and not eh_ultima_linha
+            and 0.78 * usable_w <= largura_estimada <= 0.985 * usable_w
+        ):
+            sobra = usable_w - largura_estimada
+            word_spacing = min(max(0.0, sobra / (len(palavras) - 1)), 1.6)
+            cmds.append(
+                f"BT {font_name} {font_size} Tf {word_spacing:.2f} Tw "
+                f"{margin_x:.1f} {y_curr:.1f} Td ({_escapar_pdf(linha_limpa)}) Tj 0 Tw ET"
+            )
         else:
-            comp_palavras = sum(len(p) * (font_size * 0.48) for p in palavras)
-            espaco_total_sobra = usable_w - comp_palavras
-            num_espacos = len(palavras) - 1
-            word_spacing = espaco_total_sobra / num_espacos if num_espacos > 0 else 0.0
-
-            cmds.append(f"BT {font_name} {font_size} Tf {word_spacing:.2f} Tw {margin_x:.1f} {y_curr:.1f} Td ({_escapar_pdf(linha_limpa)}) Tj 0 Tw ET")
+            cmds.append(
+                f"BT {font_name} {font_size} Tf {margin_x:.1f} {y_curr:.1f} Td "
+                f"({_escapar_pdf(linha_limpa)}) Tj ET"
+            )
 
         y_curr -= line_height
 
@@ -1865,22 +1873,18 @@ def render_relatorio_colaborador() -> None:
                 dur_dias = _durabilidade_dias_item(e)
                 dur_str = f"{dur_dias} {'DIA' if dur_dias == 1 else 'DIAS'}"
 
-                # Seleção estrita da troca mais recente registrada para este EPI
                 trocas_deste_epi = []
                 for t in trocas_do_colab:
                     t_eid = str(t.get("epi_id") or "").strip()
                     if t_eid == str(e.get("id") or "").strip():
                         dt_e = _parse_data(t.get("data_entrega") or t.get("data_troca") or t.get("created_at"))
                         if dt_e:
-                            trocas_deste_epi.append((dt_e, t))
+                            trocas_deste_epi.append((_chave_ordem_registro(t, dt_e), dt_e, t))
                 trocas_deste_epi.sort(key=lambda par: par[0], reverse=True)
 
                 if trocas_deste_epi:
-                    dt_entrega_ref, t_rec = trocas_deste_epi[0]
-                    dt_venc_calc = _parse_data(t_rec.get("data_vencimento"))
-                    if dt_venc_calc is None:
-                        dt_venc_calc = dt_entrega_ref + timedelta(days=dur_dias)
-
+                    _, dt_entrega_ref, _ = trocas_deste_epi[0]
+                    dt_venc_calc = dt_entrega_ref + timedelta(days=dur_dias)
                     bol_epi, rot_epi = _indicador_vencimento(dt_venc_calc)
                     texto_entrega_epi = _formatar_data_br(dt_entrega_ref)
                     texto_venc_epi = f"{bol_epi} {_formatar_data_br(dt_venc_calc)}"
@@ -1933,21 +1937,17 @@ def render_relatorio_colaborador() -> None:
                 dur_dias_u = _durabilidade_dias_item(u)
                 dur_str_u = f"{dur_dias_u} {'DIA' if dur_dias_u == 1 else 'DIAS'}"
 
-                # Seleção estrita da troca mais recente registrada para este Uniforme
                 trocas_deste_u = []
                 for t in trocas_do_colab:
                     if _lote_pertence_ao_item(t, "UNIFORME", str(u.get("id") or "").strip()):
                         dt_e = _parse_data(t.get("data_entrega") or t.get("data_troca") or t.get("created_at"))
                         if dt_e:
-                            trocas_deste_u.append((dt_e, t))
+                            trocas_deste_u.append((_chave_ordem_registro(t, dt_e), dt_e, t))
                 trocas_deste_u.sort(key=lambda par: par[0], reverse=True)
 
                 if trocas_deste_u:
-                    dt_entrega_ref_u, t_rec_u = trocas_deste_u[0]
-                    dt_venc_calc_u = _parse_data(t_rec_u.get("data_vencimento"))
-                    if dt_venc_calc_u is None:
-                        dt_venc_calc_u = dt_entrega_ref_u + timedelta(days=dur_dias_u)
-
+                    _, dt_entrega_ref_u, _ = trocas_deste_u[0]
+                    dt_venc_calc_u = dt_entrega_ref_u + timedelta(days=dur_dias_u)
                     bol_u, rot_u = _indicador_vencimento(dt_venc_calc_u)
                     texto_entrega_u = _formatar_data_br(dt_entrega_ref_u)
                     texto_venc_u = f"{bol_u} {_formatar_data_br(dt_venc_calc_u)}"
@@ -1995,8 +1995,16 @@ def render_relatorio_colaborador() -> None:
             manter_nao_encontrados=True,
         )
 
+        exames_ordenados = sorted(
+            exames_do_colab,
+            key=lambda x: _chave_ordem_registro(
+                x, _parse_data(x.get("data_realizacao") or x.get("data_exame") or x.get("data_aso") or x.get("created_at"))
+            ),
+            reverse=True,
+        )
+
         linhas_exames_exibir: list[dict] = []
-        for ex in exames_do_colab:
+        for ex in exames_ordenados:
             tx_id = str(ex.get("tipo_exame_id") or ex.get("exame_id") or "").strip()
             tx_info = mapa_tipos_ex.get(tx_id, {})
             combinado = {**tx_info, **ex}
@@ -2085,10 +2093,16 @@ def render_relatorio_colaborador() -> None:
             st.info("NENHUM EXAME VINCULADO À FUNÇÃO DESTE COLABORADOR.")
 
         st.subheader("🎓 Treinamentos")
-        trein_vinculados_colab = [
-            tr for tr in treinamentos
-            if str(tr.get("colaborador_id") or "").strip() == colab_sel_id
-        ]
+        trein_vinculados_colab = sorted(
+            [
+                tr for tr in treinamentos
+                if str(tr.get("colaborador_id") or "").strip() == colab_sel_id
+            ],
+            key=lambda x: _chave_ordem_registro(
+                x, _parse_data(x.get("data_realizacao") or x.get("data_conclusao") or x.get("data_vencimento") or x.get("validade"))
+            ),
+            reverse=True,
+        )
         trein_vinculados_funcao = []
         for tr in treinamentos:
             if str(tr.get("colaborador_id") or "").strip():
