@@ -94,6 +94,24 @@ def _inserir_com_fallback(supabase, tabela: str, payload: dict, protegidas: set[
     return supabase.table(tabela).insert(dados).execute()
 
 
+def _atualizar_com_fallback(supabase, tabela: str, registro_id, payload: dict, protegidas: set[str]):
+    dados = _para_maiusculo(dict(payload))
+    for _ in range(30):
+        try:
+            res = supabase.table(tabela).update(dados).eq("id", registro_id).execute()
+            if getattr(res, "data", None) is not None and len(res.data) == 0:
+                raise RuntimeError(f"Nenhuma linha alterada em '{tabela}' (verifique ID ou políticas RLS).")
+            return res
+        except Exception as e:
+            msg = str(e)
+            col_invalida = _extrair_coluna_pgrst204(msg)
+            if col_invalida and col_invalida in dados and col_invalida not in protegidas:
+                dados.pop(col_invalida)
+                continue
+            raise
+    return supabase.table(tabela).update(dados).eq("id", registro_id).execute()
+
+
 def _obter_nome_treinamento(reg: dict) -> str:
     for campo in ("nome_treinamento", "tipo_treinamento", "titulo", "nome", "curso", "descricao"):
         val = str(reg.get(campo) or "").strip().upper()
@@ -136,10 +154,14 @@ def render_treinamentos(*args, **kwargs) -> None:
         st.error(f"Erro ao conectar com o Supabase: {e}")
         return
 
-    tab1, tab2 = st.tabs([
+    tab1, tab2, tab3 = st.tabs([
         "Treinamentos Cadastrados",
         "+ Cadastrar Novo Treinamento",
+        "✏️ Editar / Excluir Treinamento",
     ])
+
+    treinamentos = _buscar_tabela("treinamentos")
+    opcoes_modalidade = ["PRESENCIAL", "EAD / ONLINE", "HÍBRIDO"]
 
     with tab1:
         col_t, col_b = st.columns([4, 1])
@@ -150,7 +172,6 @@ def render_treinamentos(*args, **kwargs) -> None:
                 _limpar_cache_treinamentos()
                 st.rerun()
 
-        treinamentos = _buscar_tabela("treinamentos")
         if treinamentos:
             linhas = []
             for tr in treinamentos:
@@ -188,7 +209,7 @@ def render_treinamentos(*args, **kwargs) -> None:
             with c2:
                 modalidade = st.selectbox(
                     "Modalidade",
-                    options=["PRESENCIAL", "EAD / ONLINE", "HÍBRIDO"],
+                    options=opcoes_modalidade,
                     index=0,
                 )
             with c3:
@@ -262,6 +283,169 @@ def render_treinamentos(*args, **kwargs) -> None:
                         st.rerun()
                     except Exception as err:
                         st.error(f"Erro ao salvar treinamento: {err}")
+
+    with tab3:
+        st.subheader("Editar ou Excluir Treinamento")
+        if not treinamentos:
+            st.info("Nenhum treinamento cadastrado para editar ou excluir.")
+        else:
+            mapa_trein = {}
+            opcoes_ids = []
+            for tr in treinamentos:
+                tid_raw = tr.get("id")
+                if tid_raw is None:
+                    continue
+                chave_t = str(tid_raw)
+                mapa_trein[chave_t] = tr
+                opcoes_ids.append(chave_t)
+
+            def _fmt_trein(chave: str) -> str:
+                obj = mapa_trein.get(chave, {})
+                nome_t = _obter_nome_treinamento(obj)
+                mod_t = str(obj.get("modalidade") or "").strip().upper()
+                val_raw = obj.get("validade_meses") if obj.get("validade_meses") is not None else obj.get("periodicidade_meses")
+                val_txt = f"{int(float(val_raw))}M" if val_raw not in (None, "") else ""
+                det = " • ".join([p for p in (mod_t, val_txt) if p and p != "—"])
+                return f"{nome_t} ({det})" if det else nome_t
+
+            trein_sel_chave = st.selectbox(
+                "Selecione o Treinamento",
+                options=opcoes_ids,
+                format_func=_fmt_trein,
+                key="select_treinamento_editar_excluir",
+            )
+            trein_atual = mapa_trein.get(trein_sel_chave, {})
+
+            mod_ini = str(trein_atual.get("modalidade") or "PRESENCIAL").strip().upper()
+            idx_mod = opcoes_modalidade.index(mod_ini) if mod_ini in opcoes_modalidade else 0
+
+            val_raw_ini = (
+                trein_atual.get("validade_meses")
+                if trein_atual.get("validade_meses") is not None
+                else trein_atual.get("periodicidade_meses")
+            )
+            try:
+                val_ini = max(1, int(float(val_raw_ini))) if val_raw_ini not in (None, "") else 12
+            except Exception:
+                val_ini = 12
+
+            carga_raw_ini = trein_atual.get("carga_horaria")
+            try:
+                carga_ini = max(1, int(float(carga_raw_ini))) if carga_raw_ini not in (None, "") else 8
+            except Exception:
+                carga_ini = 8
+
+            st_ini = str(trein_atual.get("status") or "ATIVO").strip().upper()
+            idx_st = ["ATIVO", "INATIVO"].index(st_ini) if st_ini in ("ATIVO", "INATIVO") else 0
+
+            with st.form(f"form_editar_treinamento_{trein_sel_chave}"):
+                c1, c2, c3 = st.columns(3)
+                with c1:
+                    ed_nome = st.text_input(
+                        "Nome / Tipo do Treinamento *",
+                        value=_obter_nome_treinamento(trein_atual),
+                        key=f"ed_trein_nome_{trein_sel_chave}",
+                    )
+                with c2:
+                    ed_mod = st.selectbox(
+                        "Modalidade",
+                        options=opcoes_modalidade,
+                        index=idx_mod,
+                        key=f"ed_trein_mod_{trein_sel_chave}",
+                    )
+                with c3:
+                    ed_val = st.number_input(
+                        "Validade Padrão (meses)",
+                        min_value=1,
+                        value=val_ini,
+                        step=1,
+                        key=f"ed_trein_val_{trein_sel_chave}",
+                    )
+
+                c4, c5, c6 = st.columns(3)
+                with c4:
+                    ed_cap = st.text_input(
+                        "Tipo de Capacitação",
+                        value=_obter_capacitacao(trein_atual) if _obter_capacitacao(trein_atual) != "—" else "",
+                        key=f"ed_trein_cap_{trein_sel_chave}",
+                    )
+                with c5:
+                    ed_carga = st.number_input(
+                        "Carga Horária (horas)",
+                        min_value=1,
+                        value=carga_ini,
+                        step=1,
+                        key=f"ed_trein_carga_{trein_sel_chave}",
+                    )
+                with c6:
+                    ed_st = st.selectbox(
+                        "Status",
+                        options=["ATIVO", "INATIVO"],
+                        index=idx_st,
+                        key=f"ed_trein_st_{trein_sel_chave}",
+                    )
+
+                col_sal, col_exc = st.columns(2)
+                salvar_ed = col_sal.form_submit_button("💾 Salvar Alterações", type="primary", use_container_width=True)
+                excluir_ed = col_exc.form_submit_button("🗑️ Excluir Treinamento", use_container_width=True)
+
+            if salvar_ed:
+                nome_l = str(ed_nome or "").strip().upper()
+                if not nome_l:
+                    st.warning("Preencha o campo obrigatório: Nome / Tipo do Treinamento.")
+                else:
+                    try:
+                        meses_int = int(ed_val)
+                        horas_int = int(ed_carga)
+                        cap_l = str(ed_cap or "").strip().upper()
+                        mod_l = str(ed_mod or "PRESENCIAL").strip().upper()
+                        st_l = str(ed_st or "ATIVO").strip().upper()
+                        venc_previsto = _somar_meses(date.today(), meses_int)
+
+                        payload_upd = {
+                            "tipo_treinamento": nome_l,
+                            "nome_treinamento": nome_l,
+                            "titulo": nome_l,
+                            "nome": nome_l,
+                            "modalidade": mod_l,
+                            "capacitacao": cap_l,
+                            "tipo_capacitacao": cap_l,
+                            "carga_horaria": horas_int,
+                            "validade_meses": meses_int,
+                            "periodicidade_meses": meses_int,
+                            "data_vencimento": str(venc_previsto),
+                            "validade": str(venc_previsto),
+                            "status": st_l,
+                        }
+                        _atualizar_com_fallback(
+                            supabase,
+                            "treinamentos",
+                            trein_atual.get("id"),
+                            payload_upd,
+                            protegidas={"tipo_treinamento"},
+                        )
+                        st.session_state[CHAVE_MSG_TREINAMENTO] = {
+                            "tipo": "success",
+                            "texto": f"Treinamento '{nome_l}' atualizado com sucesso!",
+                        }
+                        _limpar_cache_treinamentos()
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Erro ao atualizar treinamento: {err}")
+
+            if excluir_ed:
+                try:
+                    res_del = supabase.table("treinamentos").delete().eq("id", trein_atual.get("id")).execute()
+                    if getattr(res_del, "data", None) is not None and len(res_del.data) == 0:
+                        raise RuntimeError("Nenhum registro excluído em 'treinamentos' (verifique políticas RLS).")
+                    st.session_state[CHAVE_MSG_TREINAMENTO] = {
+                        "tipo": "success",
+                        "texto": "Treinamento excluído com sucesso!",
+                    }
+                    _limpar_cache_treinamentos()
+                    st.rerun()
+                except Exception as err:
+                    st.error(f"Erro ao excluir treinamento: {err}")
 
 
 render_treinamentos = render_treinamentos
