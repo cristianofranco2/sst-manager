@@ -84,6 +84,30 @@ def _inserir_exame_com_fallback(supabase, payload: dict):
     return supabase.table("tipos_exames").insert(dados).execute()
 
 
+def _atualizar_exame_com_fallback(supabase, exame_id, payload: dict):
+    dados = _para_maiusculo(dict(payload))
+    campos_rotulo = ("nome", "nome_exame", "tipo_exame", "descricao", "titulo")
+
+    for _ in range(30):
+        try:
+            res = supabase.table("tipos_exames").update(dados).eq("id", exame_id).execute()
+            if getattr(res, "data", None) is not None and len(res.data) == 0:
+                raise RuntimeError("Nenhuma linha alterada em 'tipos_exames' (verifique ID ou políticas RLS).")
+            return res
+        except Exception as e:
+            msg = str(e)
+            col_invalida = _extrair_coluna_pgrst204(msg)
+            if col_invalida and col_invalida in dados:
+                restantes_rotulo = [c for c in campos_rotulo if c in dados and c != col_invalida]
+                if col_invalida in campos_rotulo and not restantes_rotulo:
+                    raise
+                dados.pop(col_invalida)
+                continue
+            raise
+
+    return supabase.table("tipos_exames").update(dados).eq("id", exame_id).execute()
+
+
 def _exibir_mensagem_pendente() -> None:
     msg_info = st.session_state.pop(CHAVE_MSG_EXAME, None)
     if not msg_info:
@@ -110,10 +134,13 @@ def render_exames(*args, **kwargs) -> None:
         st.error(f"Erro ao conectar com o Supabase: {e}")
         return
 
-    tab1, tab2 = st.tabs([
+    tab1, tab2, tab3 = st.tabs([
         "Exames Cadastrados",
         "+ Cadastrar Novo Exame",
+        "✏️ Editar / Excluir Exame",
     ])
+
+    exames = _buscar_tabela("tipos_exames")
 
     with tab1:
         col_t, col_b = st.columns([4, 1])
@@ -124,7 +151,6 @@ def render_exames(*args, **kwargs) -> None:
                 _limpar_cache_exames()
                 st.rerun()
 
-        exames = _buscar_tabela("tipos_exames")
         if exames:
             linhas = []
             for ex in exames:
@@ -191,6 +217,120 @@ def render_exames(*args, **kwargs) -> None:
                         st.rerun()
                     except Exception as err:
                         st.error(f"Erro ao salvar exame: {err}")
+
+    with tab3:
+        st.subheader("Editar ou Excluir Exame")
+        if not exames:
+            st.info("Nenhum exame cadastrado para editar ou excluir.")
+        else:
+            mapa_exames = {}
+            opcoes_ids = []
+            for ex in exames:
+                ex_id_raw = ex.get("id")
+                if ex_id_raw is None:
+                    continue
+                chave_ex = str(ex_id_raw)
+                mapa_exames[chave_ex] = ex
+                opcoes_ids.append(chave_ex)
+
+            def _fmt_exame(chave: str) -> str:
+                obj = mapa_exames.get(chave, {})
+                nome_e = _obter_nome_exame(obj)
+                tuss_e = str(obj.get("codigo_tuss") or obj.get("tuss") or obj.get("codigo") or "").strip().upper()
+                val_e = _obter_validade_meses(obj)
+                partes = [p for p in (f"TUSS {tuss_e}" if tuss_e else "", f"{val_e}M") if p]
+                return f"{nome_e} ({' • '.join(partes)})" if partes else nome_e
+
+            exame_sel_chave = st.selectbox(
+                "Selecione o Exame",
+                options=opcoes_ids,
+                format_func=_fmt_exame,
+                key="select_exame_editar_excluir",
+            )
+            exame_atual = mapa_exames.get(exame_sel_chave, {})
+
+            tuss_ini = str(
+                exame_atual.get("codigo_tuss") or exame_atual.get("tuss") or exame_atual.get("codigo") or ""
+            ).strip().upper()
+            obs_ini = str(
+                exame_atual.get("observacoes") or exame_atual.get("observacao") or ""
+            ).strip().upper()
+
+            with st.form(f"form_editar_exame_{exame_sel_chave}"):
+                ed_nome = st.text_input(
+                    "Nome do Exame *",
+                    value=_obter_nome_exame(exame_atual) if _obter_nome_exame(exame_atual) != "—" else "",
+                    key=f"ed_ex_nome_{exame_sel_chave}",
+                )
+                ed_tuss = st.text_input(
+                    "Código TUSS",
+                    value=tuss_ini,
+                    key=f"ed_ex_tuss_{exame_sel_chave}",
+                )
+                ed_val = st.number_input(
+                    "Validade (meses)",
+                    min_value=1,
+                    value=_obter_validade_meses(exame_atual),
+                    step=1,
+                    key=f"ed_ex_val_{exame_sel_chave}",
+                )
+                ed_obs = st.text_area(
+                    "Observações",
+                    value=obs_ini,
+                    key=f"ed_ex_obs_{exame_sel_chave}",
+                )
+
+                col_sal, col_exc = st.columns(2)
+                salvar_ed = col_sal.form_submit_button("💾 Salvar Alterações", type="primary", use_container_width=True)
+                excluir_ed = col_exc.form_submit_button("🗑️ Excluir Exame", use_container_width=True)
+
+            if salvar_ed:
+                nome_l = str(ed_nome or "").strip().upper()
+                if not nome_l:
+                    st.warning("Preencha o campo obrigatório: Nome do Exame.")
+                else:
+                    try:
+                        tuss_l = str(ed_tuss or "").strip().upper()
+                        obs_l = str(ed_obs or "").strip().upper()
+                        meses_int = int(ed_val)
+
+                        payload_upd = {
+                            "nome": nome_l,
+                            "nome_exame": nome_l,
+                            "tipo_exame": nome_l,
+                            "descricao": nome_l,
+                            "titulo": nome_l,
+                            "codigo_tuss": tuss_l,
+                            "tuss": tuss_l,
+                            "periodicidade_meses": meses_int,
+                            "validade_meses": meses_int,
+                            "periodicidade": meses_int,
+                            "observacoes": obs_l,
+                            "observacao": obs_l,
+                        }
+                        _atualizar_exame_com_fallback(supabase, exame_atual.get("id"), payload_upd)
+                        st.session_state[CHAVE_MSG_EXAME] = {
+                            "tipo": "success",
+                            "texto": f"EXAME '{nome_l}' ATUALIZADO COM SUCESSO!",
+                        }
+                        _limpar_cache_exames()
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Erro ao atualizar exame: {err}")
+
+            if excluir_ed:
+                try:
+                    res_del = supabase.table("tipos_exames").delete().eq("id", exame_atual.get("id")).execute()
+                    if getattr(res_del, "data", None) is not None and len(res_del.data) == 0:
+                        raise RuntimeError("Nenhum registro excluído em 'tipos_exames' (verifique políticas RLS).")
+                    st.session_state[CHAVE_MSG_EXAME] = {
+                        "tipo": "success",
+                        "texto": "EXAME EXCLUÍDO COM SUCESSO!",
+                    }
+                    _limpar_cache_exames()
+                    st.rerun()
+                except Exception as err:
+                    st.error(f"Erro ao excluir exame: {err}")
 
 
 render_exames = render_exames
