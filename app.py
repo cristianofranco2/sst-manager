@@ -9,7 +9,6 @@ def _carregar_funcao(modulos_candidatos: list[str], nomes_funcao: list[str]):
             for fn_name in nomes_funcao:
                 if hasattr(modulo, fn_name) and callable(getattr(modulo, fn_name)):
                     return getattr(modulo, fn_name), None
-            # Fallback: pega qualquer função pública começando com render_
             for attr_name in dir(modulo):
                 if attr_name.startswith("render_") and callable(getattr(modulo, attr_name)):
                     return getattr(modulo, attr_name), None
@@ -55,6 +54,14 @@ render_exames, err_exames = _carregar_funcao(
 render_treinamentos, err_trein = _carregar_funcao(
     ["modules.treinamentos", "treinamentos"],
     ["render_treinamentos", "render_cadastro_treinamentos"],
+)
+render_gerenciador_emails, err_emails = _carregar_funcao(
+    ["modules.alertas_sst", "alertas_sst"],
+    ["render_gerenciador_emails"],
+)
+render_gerenciador_logs, err_logs = _carregar_funcao(
+    ["modules.alertas_sst", "alertas_sst"],
+    ["render_gerenciador_logs"],
 )
 
 st.set_page_config(
@@ -128,9 +135,16 @@ GRUPOS_MENU = {
         "📋 Exames",
         "🎓 Treinamentos",
     ],
+    "🔔 Alertas e Logs": [
+        "✉️ Gerenciador de E-mails",
+        "📜 Gerenciador de Logs",
+    ],
 }
 
 TODAS_OPCOES = [item for itens in GRUPOS_MENU.values() for item in itens]
+
+if "menu_pendente" in st.session_state and st.session_state["menu_pendente"] in TODAS_OPCOES:
+    st.session_state["modulo_ativo"] = st.session_state.pop("menu_pendente")
 
 if "modulo_ativo" not in st.session_state or st.session_state["modulo_ativo"] not in TODAS_OPCOES:
     st.session_state["modulo_ativo"] = "📄 Relatório por Colaborador"
@@ -180,6 +194,8 @@ ROTAS = {
     "👕 Uniformes": (render_uniformes, err_uni),
     "📋 Exames": (render_exames, err_exames),
     "🎓 Treinamentos": (render_treinamentos, err_trein),
+    "✉️ Gerenciador de E-mails": (render_gerenciador_emails, err_emails),
+    "📜 Gerenciador de Logs": (render_gerenciador_logs, err_logs),
 }
 
 func_render, erro_import = ROTAS.get(modulo_selecionado, (None, None))
