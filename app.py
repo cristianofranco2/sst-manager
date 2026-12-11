@@ -1,6 +1,8 @@
 import importlib
 import streamlit as st
 
+from modules.auth import CHAVE_SESSAO_USUARIO, encerrar_sessao, exigir_login, render_gerenciador_usuarios
+
 
 def _carregar_funcao(modulos_candidatos: list[str], nomes_funcao: list[str]):
     for mod_name in modulos_candidatos:
@@ -18,6 +20,16 @@ def _carregar_funcao(modulos_candidatos: list[str], nomes_funcao: list[str]):
             return None, f"Erro ao importar '{mod_name}': {e}"
     return None, f"Módulo não encontrado entre: {', '.join(modulos_candidatos)}"
 
+
+st.set_page_config(
+    page_title="Gestor SST — Indaiatuba - SP",
+    page_icon="🛡️",
+    layout="wide",
+)
+
+# Bloqueia o acesso até o usuário autenticar
+if not exigir_login():
+    st.stop()
 
 render_relatorio_colaborador, err_rel = _carregar_funcao(
     ["modules.relatorio_colaborador", "relatorio_colaborador"],
@@ -64,12 +76,6 @@ render_gerenciador_logs, err_logs = _carregar_funcao(
     ["render_gerenciador_logs"],
 )
 
-st.set_page_config(
-    page_title="Gestor SST — Indaiatuba - SP",
-    page_icon="🛡️",
-    layout="wide",
-)
-
 st.markdown(
     """
     <style>
@@ -88,7 +94,17 @@ st.markdown(
             font-size: 0.9rem;
             font-weight: 600;
             color: #64748b;
-            margin-bottom: 0.75rem;
+            margin-bottom: 0.5rem;
+        }
+        .sst-user-badge {
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: #0b3954;
+            background-color: #e0f2fe;
+            border: 1px solid #bae6fd;
+            border-radius: 6px;
+            padding: 0.35rem 0.55rem;
+            margin-bottom: 0.45rem;
         }
         .sst-menu-grupo {
             font-size: 0.72rem;
@@ -139,6 +155,9 @@ GRUPOS_MENU = {
         "✉️ Gerenciador de E-mails",
         "📜 Gerenciador de Logs",
     ],
+    "⚙️ Acesso": [
+        "🔐 Usuários e Senhas",
+    ],
 }
 
 TODAS_OPCOES = [item for itens in GRUPOS_MENU.values() for item in itens]
@@ -160,9 +179,18 @@ def _selecionar_modulo(grupo_key: str, total_grupos: int) -> None:
                 st.session_state[chave_outro] = None
 
 
+usuario_logado = st.session_state.get(CHAVE_SESSAO_USUARIO, {})
+
 with st.sidebar:
     st.markdown('<div class="sst-brand-title">Gestor SST</div>', unsafe_allow_html=True)
     st.markdown('<div class="sst-brand-sub">Indaiatuba - SP</div>', unsafe_allow_html=True)
+    st.markdown(
+        f'<div class="sst-user-badge">👤 {usuario_logado.get("nome_exibicao", "USUÁRIO")}</div>',
+        unsafe_allow_html=True,
+    )
+    if st.button("🚪 Sair", key="btn_logout_sst", use_container_width=True):
+        encerrar_sessao()
+
     st.divider()
 
     total_grupos = len(GRUPOS_MENU)
@@ -196,6 +224,7 @@ ROTAS = {
     "🎓 Treinamentos": (render_treinamentos, err_trein),
     "✉️ Gerenciador de E-mails": (render_gerenciador_emails, err_emails),
     "📜 Gerenciador de Logs": (render_gerenciador_logs, err_logs),
+    "🔐 Usuários e Senhas": (render_gerenciador_usuarios, None),
 }
 
 func_render, erro_import = ROTAS.get(modulo_selecionado, (None, None))
