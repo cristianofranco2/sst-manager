@@ -16,26 +16,49 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
         run: |
           python -c "
-          import os, urllib.request
+          import os, sys, urllib.request, urllib.error
 
-          url = os.environ['SUPABASE_URL'].rstrip('/') + '/rest/v1/config_email_sst?select=id&limit=1'
-          req = urllib.request.Request(
-              url,
-              headers={
-                  'apikey': os.environ['SUPABASE_KEY'],
-                  'Authorization': 'Bearer ' + os.environ['SUPABASE_KEY'],
-              },
-          )
-          with urllib.request.urlopen(req, timeout=20) as resp:
-              print('Supabase ping status:', resp.status)
+          supa_url = os.environ.get('SUPABASE_URL', '').strip().rstrip('/')
+          supa_key = os.environ.get('SUPABASE_KEY', '').strip()
 
-          app_url = 'https://gestor-saude-e-seguranca-do-trabalho.streamlit.app/'
-          with urllib.request.urlopen(app_url, timeout=30) as resp:
-              print('Streamlit ping status:', resp.status)
+          if not supa_url or not supa_key:
+              print('ERRO: SUPABASE_URL ou SUPABASE_KEY não configurados nos Secrets do GitHub.')
+              sys.exit(1)
+
+          headers_nav = {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36'
+          }
+
+          # 1. Ping no Supabase
+          try:
+              url = supa_url + '/rest/v1/config_email_sst?select=id&limit=1'
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      **headers_nav,
+                      'apikey': supa_key,
+                      'Authorization': 'Bearer ' + supa_key,
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  print('Supabase ping OK - status:', resp.status)
+          except Exception as e:
+              print('ERRO no ping do Supabase:', e)
+              sys.exit(1)
+
+          # 2. Ping no Streamlit Cloud (não bloqueia o fluxo se o Streamlit oscilar)
+          try:
+              app_url = 'https://gestor-saude-e-seguranca-do-trabalho.streamlit.app/'
+              req_app = urllib.request.Request(app_url, headers=headers_nav)
+              with urllib.request.urlopen(req_app, timeout=30) as resp:
+                  print('Streamlit ping OK - status:', resp.status)
+          except Exception as e:
+              print('Aviso no ping do Streamlit (não crítico):', e)
           "
 
   executar-alerta-sst:
     needs: ping-diario
+    if: always()
     runs-on: ubuntu-latest
 
     steps:
